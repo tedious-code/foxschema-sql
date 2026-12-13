@@ -21,7 +21,7 @@ export type {
   PositionalRows,
 } from './interfaces/schema-provider.interface.js';
 export * from './interfaces/diff.types.interface.js';
-export type { MigrationEvent } from './interfaces/migration.types.js';
+export type { MigrationEvent, MigrationStepRef } from './interfaces/migration.types.js';
 
 export { CompareModule } from './modules/schema-diff/compare.module.js';
 export { SqlGeneratorModule } from './modules/migrations/sql-generator.module.js';
@@ -77,6 +77,7 @@ export {
   sqlStatementCategory,
   sqlStatementCategories,
   sqlStatementCount,
+  statementsSentByAnyReading,
   firstKeyword,
   extractTableAliases,
   countReferencedTables,
@@ -110,6 +111,12 @@ export type {
   CodeFenceRange,
   MultiTableWriteWarning,
 } from './modules/sql-text/sql-splitter.js';
+export {
+  DDL_AUTOCOMMIT_DIALECTS,
+  implicitCommitReason,
+  implicitCommitEndsTransaction,
+  statementCommitsImplicitly,
+} from './modules/sql-text/implicit-commit.js';
 export type { SqlDialect, CanonicalType, CanonicalBase, RenderedType } from './modules/dialect/sql-dialect.interface.js';
 export { parseClickHouseKeyList } from './providers/clickHouse/clickhouse.sql-dialect.js';
 export { resolveDialect, tryResolveDialect, DIALECT_MAP } from './modules/dialect/registry.js';

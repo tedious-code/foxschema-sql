@@ -22,6 +22,7 @@
  */
 import { isTrivia, sqlTokens, type SqlTokenOptions } from './sql-tokens.js';
 import { canonicalForms, canonicalSql, rememberRead, sqlReadingsFor } from './sql-readings.js';
+import { readsAsTsqlBatch, tsqlBatchStatements } from './tsql-batch.js';
 
 export type StatementKind = 'sql' | 'js' | 'ts' | 'node' | 'nodets';
 
@@ -636,13 +637,13 @@ const readStatements = new Map<string, readonly ReadStatement[][]>();
 function readEachWay(text: string, dialect?: string): ReadStatement[][] {
   const fences = findCodeFences(text);
   if (fences.length === 0) {
-    return canonicalForms(text, dialect).map((form) => splitSqlOnly(form).map((s) => ({ text: s.text, cell: false })));
+    return canonicalForms(text, dialect).map((form) => statementsRun(form, dialect).map((s) => ({ text: s, cell: false })));
   }
   const out = new Map<string, ReadStatement[]>();
   for (const reading of sqlReadingsFor(text, dialect)) {
     const statements: ReadStatement[] = [];
     const sql = (gap: string) => {
-      for (const s of splitSqlOnly(canonicalSql(gap, reading))) statements.push({ text: s.text, cell: false });
+      for (const s of statementsRun(canonicalSql(gap, reading), dialect)) statements.push({ text: s, cell: false });
     };
     let cursor = 0;
     for (const fence of fences) {
@@ -674,11 +675,34 @@ function someReading(text: string, dialect: string | undefined, test: (statement
  * buffer's view.
  */
 function statementsAsSent(text: string, dialect?: string): readonly string[][] {
-  return rememberRead(sentStatements, text, dialect, () =>
-    canonicalForms(text, dialect).map((form) => splitSqlOnly(form).map((s) => s.text))
-  );
+  return rememberRead(sentStatements, text, dialect, () => canonicalForms(text, dialect).map((form) => statementsRun(form, dialect)));
 }
 const sentStatements = new Map<string, readonly string[][]>();
+
+/**
+ * Every statement any of `dialect`'s readings sends, in canonical form (see
+ * {@link statementsAsSent}). On SQL Server that includes the statements of a
+ * batch no `;` separates: `UPDATE t SET a = 1 COMMIT` is two. Exported from
+ * the package: `implicit-commit.ts` and the server's editor sessions read
+ * T-SQL batches with it, so both see the statements SQL Server runs.
+ */
+export function statementsSentByAnyReading(text: string, dialect?: string): string[] {
+  return [...new Set(statementsAsSent(text, dialect).flat())];
+}
+
+/**
+ * The statements the database runs for `form` (one canonical form): its
+ * `;`-separated statements, and on SQL Server — or a dialect we cannot name —
+ * the statements each of those holds without a `;` (`tsql-batch.ts`).
+ * `SELECT 1 DELETE FROM t` is two statements there, and the driver runs both.
+ *
+ * {@link splitSqlStatements} does not do this: it is the editor's cells, the
+ * same for every dialect, and a cell may hold a T-SQL batch.
+ */
+function statementsRun(form: string, dialect?: string): string[] {
+  const statements = splitSqlOnly(form).map((s) => s.text);
+  return readsAsTsqlBatch(dialect) ? statements.flatMap(tsqlBatchStatements) : statements;
+}
 
 /**
  * The most statements any of `dialect`'s readings finds in `text`, as the
@@ -889,7 +913,7 @@ function sqlTextIsWrite(text: string): boolean {
   // otherwise run them without a confirmation.
   if ((kw === 'select' || kw === 'table' || kw === 'values') && hasIntoTarget(text)) return true;
   if (kw === 'pragma') return isPragmaAssignment(text);
-  if (kw === 'explain') {
+  if (EXPLAIN_LEADS.has(kw)) {
     const inner = peelExplainAnalyze(text);
     return inner !== null && sqlTextIsWrite(inner);
   }
@@ -944,7 +968,7 @@ const READ_ONLY_KEYWORDS = new Set([
  * cannot be fooled by a literal. A comment reads as whitespace, as the engines
  * read it: `IN` and `TO` with a comment between them are not `INTO`.
  */
-function stripSqlStringsAndComments(sql: string): string {
+export function stripSqlStringsAndComments(sql: string): string {
   let out = '';
   for (const token of sqlTokens(sql, SPLITTER_TOKENS)) {
     const text = sql.slice(token.start, token.end);
@@ -1073,8 +1097,8 @@ function categoryOf(text: string): SqlStatementCategory {
   if (GRANT_KEYWORDS.has(kw)) return 'grant';
   if (DML_KEYWORDS.has(kw)) return 'dml';
 
-  if (kw === 'explain') {
-    // Plain EXPLAIN only plans; EXPLAIN ANALYZE runs the inner statement.
+  if (EXPLAIN_LEADS.has(kw)) {
+    // Plain EXPLAIN only plans (DESC t describes); EXPLAIN ANALYZE runs the inner statement.
     const inner = peelExplainAnalyze(text);
     return inner === null ? 'read' : categoryOf(inner);
   }
@@ -1139,9 +1163,9 @@ export function statementVerb(text: string, dialect?: string): string | null {
 function verbOf(text: string): string | null {
   const kw = firstKeyword(text);
   if (!kw) return null;
-  if (kw === 'explain') {
+  if (EXPLAIN_LEADS.has(kw)) {
     const inner = peelExplainAnalyze(text);
-    return inner ? verbOf(inner) : 'explain';
+    return inner ? verbOf(inner) : kw;
   }
   if (kw === 'with') return keywordAfterWithCtes(text);
   return kw;
@@ -1161,7 +1185,7 @@ export function isMutatingDmlStatement(text: string, dialect?: string): boolean 
 function sqlTextIsMutatingDml(text: string): boolean {
   const kw = firstKeyword(text);
   if (!kw) return false;
-  if (kw === 'explain') {
+  if (EXPLAIN_LEADS.has(kw)) {
     const inner = peelExplainAnalyze(text);
     return inner !== null && sqlTextIsMutatingDml(inner);
   }
@@ -1221,7 +1245,7 @@ function sqlTextIsInsertOnlyWrite(text: string): boolean {
   if (!sqlTextIsWrite(text)) return false;
   const kw = firstKeyword(text);
   if (!kw) return false;
-  if (kw === 'explain') {
+  if (EXPLAIN_LEADS.has(kw)) {
     const inner = peelExplainAnalyze(text);
     return inner !== null && sqlTextIsInsertOnlyWrite(inner);
   }
@@ -1246,6 +1270,9 @@ const PAGEABLE_VERBS = new Set(['select', 'values']);
  * Writes, data-modifying CTEs, DDL, SET, SHOW, EXPLAIN, CALL, etc. are not.
  */
 export function isPageableStatement(text: string, dialect?: string): boolean {
+  // A wrap pages one statement. `SELECT … DELETE … SELECT … ORDER BY 1` on SQL
+  // Server is three, and appending OFFSET … FETCH ran all three.
+  if (sqlStatementCount(text, dialect) > 1) return false;
   const verb = statementVerb(text, dialect);
   if (verb === null || !PAGEABLE_VERBS.has(verb)) return false;
   // `WITH i AS (INSERT … RETURNING id) SELECT id FROM i` reports verb SELECT
@@ -1253,75 +1280,83 @@ export function isPageableStatement(text: string, dialect?: string): boolean {
   return !isWriteStatement(text, dialect);
 }
 
+/** Verbs that explain a statement: EXPLAIN everywhere, DESC / DESCRIBE on MySQL. */
+const EXPLAIN_LEADS = new Set(['explain', 'describe', 'desc']);
+
+/** Both spellings PostgreSQL accepts; MySQL has the first. */
+const ANALYZE_WORDS = new Set(['analyze', 'analyse']);
+
 /**
- * If `text` is `EXPLAIN ANALYZE <stmt>` or `EXPLAIN (ANALYZE[, …]) <stmt>`,
- * return the inner statement; otherwise null (plain EXPLAIN is planning-only).
+ * PostgreSQL EXPLAIN options that only shape the plan it prints. An option not
+ * on this list — a new one, a quoted name, anything — counts as running the
+ * statement.
+ */
+const PLAN_ONLY_OPTIONS = new Set([
+  'verbose', 'costs', 'settings', 'generic_plan', 'buffers', 'serialize', 'wal', 'timing', 'summary', 'memory', 'format',
+]);
+
+/**
+ * If `text` explains a statement and runs it — `EXPLAIN ANALYZE <stmt>`,
+ * `EXPLAIN ANALYSE`, `EXPLAIN (…, ANALYZE …) <stmt>`, MySQL's `DESC ANALYZE` /
+ * `DESCRIBE ANALYZE` — return the statement; otherwise null (plain EXPLAIN
+ * only plans, and `DESC t` describes a table).
  *
- * Also strips trailing explain options that can sit between ANALYZE and the
- * real statement — Postgres legacy `VERBOSE`, MySQL `FORMAT=…` — so write
- * classification sees `DELETE`/`UPDATE`/… rather than `VERBOSE`/`FORMAT`.
+ * Fails closed. A parenthesised option list runs the statement unless every
+ * option in it is a bare name on {@link PLAN_ONLY_OPTIONS}: PostgreSQL reads
+ * `("analyze")` as ANALYZE, and the canonical form this reads has turned every
+ * quoted name into `"n"`. ANALYZE with a value — even `false` — counts as on.
+ * Bare words between EXPLAIN and the statement (`VERBOSE`, `FORMAT = TREE`)
+ * are skipped, in any order, so `EXPLAIN FORMAT=TREE ANALYZE DELETE` is seen.
  */
 function peelExplainAnalyze(text: string): string | null {
-  const lead = firstKeywordSpan(text);
-  if (!lead || lead.word !== 'explain') return null;
-  const i = skipWsAndComments(text, lead.end);
-  if (i >= text.length) return null;
-
-  let afterAnalyze: number;
-
-  // EXPLAIN ANALYZE <stmt>
-  if (/[A-Za-z_]/.test(text[i]!)) {
+  const toks: { v: string; word: boolean; start: number; end: number }[] = [];
+  for (const t of sqlTokens(text, SPLITTER_TOKENS)) {
+    if (!isTrivia(t)) toks.push({ v: t.kind === 'word' ? t.upper.toLowerCase() : t.kind === 'punct' ? t.upper : '', word: t.kind === 'word', start: t.start, end: t.end });
+  }
+  let i = toks.findIndex((t) => t.v !== '(' && t.v !== ';');
+  if (i < 0 || !EXPLAIN_LEADS.has(toks[i]!.v)) return null;
+  i++;
+  let runs = false;
+  if (toks[i]?.v === '(') {
+    // EXPLAIN ( option [value] [, …] ) <stmt>
+    let depth = 0;
+    let first = true;
     let j = i;
-    while (j < text.length && /[A-Za-z_0-9]/.test(text[j]!)) j++;
-    if (text.slice(i, j).toLowerCase() !== 'analyze') return null;
-    afterAnalyze = j;
-  } else if (text[i] === '(') {
-    // EXPLAIN (ANALYZE [, …]) <stmt>
-    const close = text.indexOf(')', i + 1);
-    if (close < 0) return null;
-    const opts = text.slice(i + 1, close);
-    if (!/(^|,)\s*analyze\b/i.test(opts)) return null;
-    afterAnalyze = close + 1;
-  } else {
-    return null;
-  }
-
-  return skipExplainTrailingOptions(text, afterAnalyze);
-}
-
-/**
- * Skip Postgres/MySQL explain options that may follow ANALYZE before the
- * explainable statement (`VERBOSE`, `FORMAT = TREE`, …).
- */
-function skipExplainTrailingOptions(text: string, from: number): string {
-  let i = skipWsAndComments(text, from);
-  while (i < text.length) {
-    if (/^verbose\b/i.test(text.slice(i))) {
-      i += 'verbose'.length;
-      i = skipWsAndComments(text, i);
-      continue;
-    }
-    if (/^format\b/i.test(text.slice(i))) {
-      i += 'format'.length;
-      i = skipWsAndComments(text, i);
-      if (text[i] === '=') {
-        i += 1;
-        i = skipWsAndComments(text, i);
-        if (text[i] === "'" || text[i] === '"') {
-          const q = text[i]!;
-          i += 1;
-          while (i < text.length && text[i] !== q) i += 1;
-          if (i < text.length) i += 1;
-        } else {
-          while (i < text.length && /[A-Za-z0-9_]/.test(text[i]!)) i += 1;
-        }
-        i = skipWsAndComments(text, i);
+    for (; j < toks.length; j++) {
+      const t = toks[j]!;
+      if (t.v === '(') depth++;
+      else if (t.v === ')' && --depth === 0) break;
+      if (depth === 1 && t.v === ',') {
+        first = true;
+        continue;
       }
-      continue;
+      if (depth === 1 && first && t.v !== '(') {
+        first = false;
+        if (!t.word || ANALYZE_WORDS.has(t.v) || !PLAN_ONLY_OPTIONS.has(t.v)) runs = true;
+      }
     }
-    break;
+    // An unclosed list: whatever follows is what would run.
+    if (j >= toks.length) return text.slice(toks[i]!.end);
+    i = j + 1;
   }
-  return text.slice(i);
+  // EXPLAIN [ANALYZE | ANALYSE] [VERBOSE] [FORMAT [=] x] … <stmt>, in any order.
+  for (;;) {
+    const v = toks[i]?.v ?? '';
+    if (ANALYZE_WORDS.has(v)) {
+      runs = true;
+      i++;
+    } else if (v === 'verbose' || v === 'extended' || v === 'partitions') {
+      i++;
+    } else if (v === 'format') {
+      i++;
+      if (toks[i]?.v === '=') i++;
+      if (i < toks.length) i++;
+    } else {
+      break;
+    }
+  }
+  if (!runs) return null;
+  return i < toks.length ? text.slice(toks[i]!.start) : '';
 }
 
 /**

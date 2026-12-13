@@ -4,8 +4,19 @@ import type { IndexInfo } from '../../interfaces/index.js';
 import type { SqlDialect, ColumnSpec } from '../dialect/sql-dialect.interface.js';
 import { resolveDialect, tryResolveDialect } from '../dialect/registry.js';
 import { dialectSupportsFk, type FkFeatureSupport } from '../dialect/fk-support.js';
-import { compareKey } from '../schema-diff/compare-key.js';
+import { bareObjectName, compareKey } from '../schema-diff/compare-key.js';
 import { escapeRegExp } from '../../cores/escape-regexp.js';
+import { dialectFamily } from '../../providers/provider-settings.js';
+import { sqlReadings } from '../sql-text/sql-readings.js';
+import { sqlTokens } from '../sql-text/sql-tokens.js';
+
+/** A dependent (FK or trigger) of one table, for `preDropped`; NUL cannot occur in a name. */
+const dependentKey = (table: Pick<TableDiff, 'tableName'>, kind: 'FK' | 'TRIGGER', name: string): string =>
+  `${compareKey(table.tableName)}\u0000${kind}\u0000${name.toUpperCase()}`;
+
+/** Matches `name` as a whole identifier, any case, bare or quoted. */
+const nameReferencePattern = (name: string): RegExp =>
+  new RegExp(`(^|[^A-Za-z0-9_$#])${escapeRegExp(name)}(?![A-Za-z0-9_$#])`, 'i');
 
 /** One key per (type, name) pair; NUL cannot occur in either part. */
 const selectionKey = (d: Pick<TableDiff, 'objectType' | 'tableName'>): string =>
@@ -180,6 +191,10 @@ function oneLineComment(text: string): string {
  * cross-dialect, where nothing opening with `--` carried a non-comment line, so
  * this is a no-op on valid output. A statement that does not open with `--` is
  * never touched, so real DDL cannot be commented out.
+ *
+ * Not applied to an object's catalog definition (`definitionStatement`): one
+ * that opens with comment lines — SQL Server keeps them — is still a CREATE,
+ * and this turned it into comments from top to bottom.
  */
 function keepCommentCommented(statement: string): string {
   const lines = statement.split(/\r\n|\r|\n/);
@@ -187,6 +202,23 @@ function keepCommentCommented(statement: string): string {
   if (lines.length < 2 || !lines[0]!.trimStart().startsWith('--')) return statement;
   if (lines.every(isComment)) return statement;
   return lines.map((line, i) => (i === 0 || isComment(line) ? line : `-- ${line}`)).join('\n');
+}
+
+/**
+ * `src.` → `tgt.` in every form a qualifier is written: bracketed (`[src].`),
+ * double-quoted, backticked or bare, any case. The bare form needs a word
+ * boundary in front, so `xsrc.` and the `src` in `t.src` are left alone. Only
+ * the name changes; the spacing around the dot is kept as written.
+ */
+function requalifyText(text: string, src: string, tgt: string): string {
+  const esc = escapeRegExp(src);
+  // A function replacement, so a `$` in the target name is never read as `$1`.
+  const keepDot = (open: string, close: string) => (_: string, dot: string) => `${open}${tgt}${close}${dot}`;
+  return text
+    .replace(new RegExp(`\\[${esc}\\](\\s*\\.)`, 'gi'), keepDot('[', ']'))
+    .replace(new RegExp(`"${esc}"(\\s*\\.)`, 'gi'), keepDot('"', '"'))
+    .replace(new RegExp('`' + esc + '`(\\s*\\.)', 'gi'), keepDot('`', '`'))
+    .replace(new RegExp(`\\b${esc}(\\.)`, 'gi'), keepDot('', ''));
 }
 
 function isWellFormedQuotedIdentifier(name: string): boolean {
@@ -216,6 +248,34 @@ export class SqlGeneratorModule {
    * keyed by name rather than by strategy object (`dialectSupportsFk`).
    */
   private dialectName = '';
+
+  /**
+   * Statements that are an object's own definition, read from the catalog and
+   * emitted as they stand. `keepCommentCommented` must not touch them: SQL
+   * Server keeps whatever preceded CREATE in the batch, so a routine whose
+   * source opened with `-- note` lines starts with `--` too, and the backstop
+   * commented out every line of it — the step "succeeded" and created nothing.
+   * The backstop exists for notes this module and the dialect hooks write; a
+   * definition is source SQL that runs anyway, so exempting it opens nothing.
+   * Reset per plan, like `fkCycleKeys`.
+   */
+  private catalogDefinitions = new Set<string>();
+
+  /**
+   * FK constraints and triggers on tables that survive the plan, dropped early
+   * in the DROP phase because a removed object depends on them being gone
+   * first (see `inboundDependentDrops`). Keyed by `dependentKey`; the ALTER
+   * phase skips these so it does not drop them a second time — Oracle and SQL
+   * Server have no `DROP CONSTRAINT IF EXISTS` here. Reset per plan.
+   */
+  private preDropped = new Set<string>();
+
+  /** A catalog definition ready to emit: terminated, and exempt from the comment backstop. */
+  private definitionStatement(definition: string): string {
+    const statement = this.ensureSemicolon(definition);
+    this.catalogDefinitions.add(statement);
+    return statement;
+  }
 
   /** What this dialect can do with foreign keys. Empty name ⇒ the full matrix. */
   private fkSupport(): FkFeatureSupport {
@@ -260,11 +320,31 @@ export class SqlGeneratorModule {
     const src = mapping?.sourceSchema?.trim();
     const tgt = mapping?.targetSchema?.trim();
     if (!src || !tgt || src.toUpperCase() === tgt.toUpperCase()) return statement;
+    if (dialectFamily(this.dialectName) !== 'mysql') return requalifyText(statement, src, tgt);
 
-    const escaped = escapeRegExp(src);
-    return statement
-      .replace(new RegExp(`"${escaped}"\\.`, 'gi'), `"${tgt}".`)
-      .replace(new RegExp(`\\b${escaped}\\.`, 'gi'), `${tgt}.`);
+    // MySQL, MariaDB and TiDB store a view fully qualified with the database it
+    // was created in, in backticks — `demo_a`.`customers` — so the backticked
+    // form is the one that matters here. String literals are data there, not
+    // references (`"…"` is a string too in the default sql_mode), so they are
+    // left alone: only the text between them is rewritten. A qualifier never
+    // spans a literal, so rewriting each stretch on its own misses nothing.
+    //
+    // Other dialects keep rewriting inside literals: PostgreSQL renders a
+    // sequence reference in a view as `nextval('demo_a.seq'::regclass)`, which
+    // must follow the schema.
+    const reading = sqlReadings(this.dialectName).find((r) => r.backslashEscapes && !r.ansiQuotes) ?? {};
+    let out = '';
+    let code = '';
+    for (const token of sqlTokens(statement, reading)) {
+      const text = statement.slice(token.start, token.end);
+      if (token.kind === 'string') {
+        out += requalifyText(code, src, tgt) + text;
+        code = '';
+      } else {
+        code += text;
+      }
+    }
+    return out + requalifyText(code, src, tgt);
   }
 
   /** Drops any leading "schema." prefix from an object name, and quotes if needed. */
@@ -296,12 +376,7 @@ export class SqlGeneratorModule {
     const src = mapping?.sourceSchema?.trim();
     const tgt = mapping?.targetSchema?.trim();
     if (!src || !tgt || src.toUpperCase() === tgt.toUpperCase()) return defaultValue;
-    const esc = escapeRegExp(src);
-    return defaultValue
-      .replace(new RegExp(`\\[${esc}\\]\\s*\\.`, 'gi'), `[${tgt}].`)
-      .replace(new RegExp(`"${esc}"\\s*\\.`, 'gi'), `"${tgt}".`)
-      .replace(new RegExp('`' + esc + '`\\s*\\.', 'gi'), `\`${tgt}\`.`)
-      .replace(new RegExp(`\\b${esc}\\.`, 'gi'), `${tgt}.`);
+    return requalifyText(defaultValue, src, tgt);
   }
 
   /** PK columns from the named constraint, falling back to per-column flags. */
@@ -586,8 +661,14 @@ export class SqlGeneratorModule {
     return sql;
   }
 
-  private dropObjectStatements(obj: TableDiff, mapping?: SchemaMapping, dialect?: SqlDialect): string[] {
-    const statements: string[] = [];
+  private dropObjectStatements(
+    obj: TableDiff,
+    mapping?: SchemaMapping,
+    dialect?: SqlDialect,
+    /** Dependents on surviving tables that must go before this object (`inboundDependentDrops`). */
+    dependentDrops: string[] = []
+  ): string[] {
+    const statements: string[] = [...dependentDrops];
     // Use the object's native casing (it's the only thing the target DB actually has) —
     // obj.tableName is the uppercased match key from compare.module.ts, not a real identifier.
     const name = this.qualify(obj.targetTable?.name ?? obj.tableName, mapping);
@@ -692,7 +773,7 @@ export class SqlGeneratorModule {
         // See renderCreateTable: an unterminated CREATE TRIGGER swallows the
         // next statement. The dialect hooks already end in `;`; this is a no-op
         // for them and supplies the terminator for a raw catalog definition.
-        statements.push(this.ensureSemicolon(stmt ?? trg.definition));
+        statements.push(stmt ? this.ensureSemicolon(stmt) : this.definitionStatement(trg.definition));
       }
     } else if (obj.objectType === 'SEQUENCE' && source) {
       statements.push(this.renderCreateSequence({ ...source, name }, dialect));
@@ -712,7 +793,7 @@ export class SqlGeneratorModule {
         const body = this.ensureSemicolon(obj.definition);
         statements.push(dialect.createViewStatement?.(name, body) ?? `CREATE OR REPLACE VIEW ${name} AS\n${body}`);
       } else {
-        statements.push(this.ensureSemicolon(obj.definition));
+        statements.push(this.definitionStatement(obj.definition));
       }
     }
     return statements;
@@ -853,6 +934,7 @@ export class SqlGeneratorModule {
       // also requires the column to still exist if the FK holds a reference.
       if (!mapping?.nonDestructive) {
         for (const fk of obj.foreignKeyDiffs.filter((f) => f.status === 'REMOVED' || f.status === 'MODIFIED')) {
+          if (this.preDropped.has(dependentKey(obj, 'FK', fk.name))) continue;
           if (fk.name) {
             const fkName = this.bareName(fk.name);
             statements.push(
@@ -1037,6 +1119,7 @@ export class SqlGeneratorModule {
       // IF EXISTS issued with the wrong case silently no-ops instead of erroring, leaving
       // the table permanently flagged as modified on every future compare.
       for (const trg of (obj.triggerDiffs ?? []).filter((t) => t.status === 'MODIFIED' || (t.status === 'REMOVED' && !mapping?.nonDestructive))) {
+        if (this.preDropped.has(dependentKey(obj, 'TRIGGER', trg.name))) continue;
         const dropName = trg.target?.name ?? trg.name;
         statements.push(
           dialect.dropTriggerStatement?.(this.bareName(dropName), tableName) ??
@@ -1047,7 +1130,7 @@ export class SqlGeneratorModule {
         if (!trg.source?.definition) continue;
         const trgSpec = { name: trg.source.name, timing: trg.source.timing, event: trg.source.event, definition: trg.source.definition };
         const stmt = dialect.createTriggerStatement?.(trgSpec, tableName) ?? null;
-        statements.push(this.ensureSemicolon(stmt ?? trg.source.definition));
+        statements.push(stmt ? this.ensureSemicolon(stmt) : this.definitionStatement(trg.source.definition));
       }
 
       // Recreate any views dropped by the dialect's dropDependentViewsBlock above.
@@ -1072,7 +1155,7 @@ export class SqlGeneratorModule {
           );
         } else {
           // FUNCTION / PROCEDURE — stored definition is already a full CREATE statement.
-          statements.push(body);
+          statements.push(this.definitionStatement(rawDef));
         }
       }
     } else if (obj.objectType === 'SEQUENCE' && obj.sourceTable) {
@@ -1155,7 +1238,7 @@ export class SqlGeneratorModule {
         } else if (obj.objectType === 'TRIGGER') {
           statements.push(`DROP TRIGGER IF EXISTS ${tableName};`);
         }
-        statements.push(this.ensureSemicolon(obj.definition));
+        statements.push(this.definitionStatement(obj.definition));
       }
     }
 
@@ -1234,7 +1317,14 @@ export class SqlGeneratorModule {
     const sequences = removed.filter((o) => o.objectType === 'SEQUENCE');
     const types     = removed.filter((o) => o.objectType === 'TYPE');
     // Views, functions, procedures, triggers — reference tables but don't own them.
-    const others    = removed.filter((o) => !['TABLE', 'SEQUENCE', 'TYPE'].includes(o.objectType));
+    // Among themselves: a trigger calls a routine and a view can call a function,
+    // so triggers go first, then views (a view over another view first), then
+    // routines. PostgreSQL refuses DROP FUNCTION while a trigger still uses it.
+    const rank = (o: TableDiff): number =>
+      o.objectType === 'TRIGGER' ? 0 : o.objectType === 'VIEW' || o.objectType === 'MQT' ? 1 : ROUTINE_TYPES.has(o.objectType) ? 2 : 3;
+    const others = this.sortViewsByReference(
+      removed.filter((o) => !['TABLE', 'SEQUENCE', 'TYPE'].includes(o.objectType))
+    ).sort((a, b) => rank(a) - rank(b));
 
     const byKey = new Map<string, TableDiff>(
       tables.map((t) => [t.tableName.toUpperCase(), t])
@@ -1257,11 +1347,98 @@ export class SqlGeneratorModule {
     for (const t of tables) visit(t);
 
     // Drop order:
-    // 1. Views / routines / triggers first (they reference tables but don't own anything)
+    // 1. Triggers, views, routines first (they reference tables but don't own anything)
     // 2. Tables in FK-safe order (dropping a table auto-drops its owned sequences in Postgres)
-    // 3. Sequences last — IF EXISTS is a no-op when already dropped by a table drop
-    // 4. Types last — columns that reference them are gone after the table drops above
+    // 3. Sequences and types — `generateMigrationPlan` runs these after the ALTER
+    //    phase, because a surviving table's column can still use the type (or
+    //    default to the sequence) until its own ALTER drops or retypes it.
+    //    IF EXISTS keeps a sequence a table drop already took a no-op.
     return [...others, ...addOrder.reverse(), ...sequences, ...types];
+  }
+
+  /**
+   * Removed views ordered so one that reads another is dropped first. Text
+   * reference, like `tableReferencePattern`: no catalog dependency data
+   * survives into a diff. Non-views keep their relative order.
+   */
+  private sortViewsByReference(objects: TableDiff[]): TableDiff[] {
+    const views = objects.filter((o) => o.objectType === 'VIEW' || o.objectType === 'MQT');
+    if (views.length < 2) return objects;
+    const nameOf = (o: TableDiff) => bareObjectName(o.targetTable?.name ?? o.tableName);
+    const defOf = (o: TableDiff) => o.targetTable?.definition ?? o.definition ?? '';
+    const visited = new Set<TableDiff>();
+    const ordered: TableDiff[] = [];
+    // Readers before what they read: visit every view that references `v`, then `v`.
+    const visit = (v: TableDiff) => {
+      if (visited.has(v)) return;
+      visited.add(v);
+      const pattern = nameReferencePattern(nameOf(v));
+      for (const reader of views) {
+        if (reader !== v && pattern.test(defOf(reader))) visit(reader);
+      }
+      ordered.push(v);
+    };
+    for (const v of views) visit(v);
+    // A view is pushed only after every view reading it, so readers come first.
+    return [...ordered, ...objects.filter((o) => !views.includes(o))];
+  }
+
+  /**
+   * Statements to drop, ahead of a removed object, what still depends on it on
+   * tables this plan keeps:
+   *
+   * - a removed TABLE: the FK constraints of surviving tables that point at it
+   *   (their FK diffs are REMOVED/MODIFIED, but the ALTER phase that drops them
+   *   runs after the DROP phase). Oracle ORA-02449, MySQL 3730, PostgreSQL
+   *   2BP01 otherwise — and on Oracle/MySQL every drop before it has committed.
+   * - a removed FUNCTION/PROCEDURE: the REMOVED/MODIFIED triggers of surviving
+   *   tables whose definition calls it.
+   *
+   * Each one is recorded in `preDropped` so the ALTER phase does not repeat it.
+   */
+  private inboundDependentDrops(
+    obj: TableDiff,
+    survivors: TableDiff[],
+    dialect: SqlDialect,
+    mapping?: SchemaMapping
+  ): string[] {
+    const statements: string[] = [];
+    if (obj.objectType === 'TABLE') {
+      const key = compareKey(obj.tableName);
+      for (const child of survivors) {
+        const childTable = this.qualify(child.targetTable?.name ?? child.tableName, mapping);
+        for (const fk of child.foreignKeyDiffs) {
+          if (fk.status !== 'REMOVED' && fk.status !== 'MODIFIED') continue;
+          if (!fk.name || !fk.target || compareKey(fk.target.referencedTable) !== key) continue;
+          const id = dependentKey(child, 'FK', fk.name);
+          if (this.preDropped.has(id)) continue;
+          this.preDropped.add(id);
+          const fkName = this.bareName(fk.name);
+          statements.push(
+            dialect.dropForeignKeyStatement?.(childTable, fkName) ??
+              `ALTER TABLE ${childTable} DROP CONSTRAINT IF EXISTS ${fkName};`
+          );
+        }
+      }
+    } else if (ROUTINE_TYPES.has(obj.objectType)) {
+      const pattern = nameReferencePattern(bareObjectName(obj.targetTable?.name ?? obj.tableName));
+      for (const owner of survivors) {
+        const ownerTable = this.qualify(owner.targetTable?.name ?? owner.tableName, mapping);
+        for (const trg of owner.triggerDiffs ?? []) {
+          if (trg.status !== 'REMOVED' && trg.status !== 'MODIFIED') continue;
+          if (!pattern.test(trg.target?.definition ?? '')) continue;
+          const id = dependentKey(owner, 'TRIGGER', trg.name);
+          if (this.preDropped.has(id)) continue;
+          this.preDropped.add(id);
+          const dropName = trg.target?.name ?? trg.name;
+          statements.push(
+            dialect.dropTriggerStatement?.(this.bareName(dropName), ownerTable) ??
+              `DROP TRIGGER ${this.qualify(dropName, mapping)};`
+          );
+        }
+      }
+    }
+    return statements;
   }
 
   /** Build a CREATE step for an ADDED procedural object (routine, view, or trigger). */
@@ -1322,13 +1499,23 @@ export class SqlGeneratorModule {
     // Pin the target dialect into the mapping so the render helpers can detect a
     // cross-dialect migration and translate column types accordingly.
     const m: SchemaMapping = { ...mapping, targetDialect: mapping?.targetDialect ?? dialectStr };
+    this.catalogDefinitions = new Set();
+    this.preDropped = new Set();
     const steps: MigrationStep[] = [];
     const depContext = contextDiffs ?? diffs;
-    
+
     // Non-destructive mode never drops objects that exist only in the target.
+    // Types and sequences wait until after the ALTER phase (see sortRemovedByDependency).
+    const lateDrops: TableDiff[] = [];
     if (!m.nonDestructive) {
+      const survivors = diffs.filter((d) => d.status === 'MODIFIED' && d.objectType === 'TABLE');
       for (const obj of this.sortRemovedByDependency(diffs.filter((d) => d.status === 'REMOVED'))) {
-        steps.push({ objectName: flattenIdentifier(obj.tableName), objectType: obj.objectType, action: 'DROP', statements: this.dropObjectStatements(obj, m, dialect) });
+        if (obj.objectType === 'SEQUENCE' || obj.objectType === 'TYPE') {
+          lateDrops.push(obj);
+          continue;
+        }
+        const dependents = this.inboundDependentDrops(obj, survivors, dialect, m);
+        steps.push({ objectName: flattenIdentifier(obj.tableName), objectType: obj.objectType, action: 'DROP', statements: this.dropObjectStatements(obj, m, dialect, dependents) });
       }
     }
 
@@ -1367,6 +1554,11 @@ export class SqlGeneratorModule {
       });
     }
 
+    // Removed types and sequences, now that no surviving column uses them.
+    for (const obj of lateDrops) {
+      steps.push({ objectName: flattenIdentifier(obj.tableName), objectType: obj.objectType, action: 'DROP', statements: this.dropObjectStatements(obj, m, dialect) });
+    }
+
     // ADDED views/triggers come last so they can reference columns and tables that
     // were added/modified in the steps above (and, for triggers, routines created
     // just before the ALTER phase above).
@@ -1386,7 +1578,10 @@ export class SqlGeneratorModule {
       .filter((s) => s.statements.length > 0)
       .map((s) => ({
         ...s,
-        statements: s.statements.map((st) => keepCommentCommented(this.remapSchema(st, m))),
+        statements: s.statements.map((st) => {
+          const remapped = this.remapSchema(st, m);
+          return this.catalogDefinitions.has(st) ? remapped : keepCommentCommented(remapped);
+        }),
       }));
 
     // Attach skipped list so generateMigrationSql can report it.
@@ -1446,14 +1641,21 @@ export class SqlGeneratorModule {
       return sql + `-- No schema changes detected. Target database is in sync with source.`;
     }
 
-    const sections: Array<{ action: MigrationStep['action']; title: string }> = [
-      { action: 'DROP', title: 'DROP REMOVED OBJECTS' },
-      { action: 'CREATE', title: 'CREATE ADDED OBJECTS' },
-      { action: 'ALTER', title: 'ALTER MODIFIED OBJECTS' },
+    // Removed types and sequences are planned after the ALTER phase; a DROP
+    // step past the first non-DROP one belongs in the closing section, so the
+    // script runs top to bottom in the same order the executor does.
+    const firstNonDrop = steps.findIndex((s) => s.action !== 'DROP');
+    const isLateDrop = (s: MigrationStep, i: number) =>
+      s.action === 'DROP' && firstNonDrop >= 0 && i > firstNonDrop;
+    const sections: Array<{ title: string; pick: (s: MigrationStep, i: number) => boolean }> = [
+      { title: 'DROP REMOVED OBJECTS', pick: (s, i) => s.action === 'DROP' && !isLateDrop(s, i) },
+      { title: 'CREATE ADDED OBJECTS', pick: (s) => s.action === 'CREATE' },
+      { title: 'ALTER MODIFIED OBJECTS', pick: (s) => s.action === 'ALTER' },
+      { title: 'DROP REMOVED TYPES AND SEQUENCES', pick: isLateDrop },
     ];
 
     for (const section of sections) {
-      const sectionSteps = steps.filter((s) => s.action === section.action);
+      const sectionSteps = steps.filter(section.pick);
       if (sectionSteps.length === 0) continue;
 
       sql += `-- -------------------------------------------------------------------------\n`;

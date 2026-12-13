@@ -11,6 +11,7 @@ ColumnInfo
 CompareModule
 ConnectionAuthMethod
 ConnectionOptions
+DDL_AUTOCOMMIT_DIALECTS
 DEFAULT_PORTS
 DIALECTS
 DIALECT_MAP
@@ -54,6 +55,7 @@ MigrationEvent
 MigrationFile
 MigrationFileHeader
 MigrationStep
+MigrationStepRef
 MultiTableWriteWarning
 NodeCodeCellKind
 ObjectTypeReadiness
@@ -141,6 +143,8 @@ groupRoleRows
 hasSqlDialect
 identityInsertFor
 identityInsertSupport
+implicitCommitEndsTransaction
+implicitCommitReason
 inlineSqlParams
 isCodeCellKind
 isFileDialect
@@ -194,7 +198,9 @@ sqlStatementCategories
 sqlStatementCategory
 sqlStatementCount
 sqlTag
+statementCommitsImplicitly
 statementVerb
+statementsSentByAnyReading
 storedAuthMethod
 stripCodeFenceMarkers
 stripFullLineSqlComments

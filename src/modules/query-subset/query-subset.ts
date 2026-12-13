@@ -192,8 +192,38 @@ function isPlainFieldRef(name: string): boolean {
   return segments.every((segment) => SEGMENT.test(segment));
 }
 
-/** One identifier segment. No nesting, so no backtracking to worry about. */
+/**
+ * One identifier segment. No nesting, so no backtracking to worry about.
+ * A leading `$` still matches here (it reads as a name to SQL); `operatorField`
+ * refuses it for every column of the finished intent, quoted or not.
+ */
 const SEGMENT = /^[A-Za-z_$][\w$]*$/;
+
+/**
+ * True when any dotted segment of a field name starts with `$`.
+ *
+ * MongoDB reads a `$` key as an operator, not a field: `WHERE $comment = 'x'`
+ * became the filter `{ $comment: 'x' }`, which matches every document, so a
+ * DELETE emptied the collection; `$expr` did the same and `$where` ran
+ * server-side JavaScript. A `$` inside a segment (`a$b`) is an ordinary name.
+ */
+function operatorField(name: string): boolean {
+  return name.split('.').some((segment) => segment.startsWith('$'));
+}
+
+/** Every field name an intent addresses, in any clause. */
+function intentColumns(intent: SubsetIntent): string[] {
+  switch (intent.kind) {
+    case 'select':
+      return [...(intent.columns === '*' ? [] : intent.columns), ...intent.where.map((w) => w.column)];
+    case 'insert':
+      return intent.assignments.map((a) => a.column);
+    case 'update':
+      return [...intent.set.map((s) => s.column), ...intent.where.map((w) => w.column)];
+    case 'delete':
+      return intent.where.map((w) => w.column);
+  }
+}
 
 /**
  * The text inside `( … )` when one pair of parentheses wraps all of `text`,
@@ -305,6 +335,21 @@ const COMMA = /^\s*,\s*/;
  * "run it some other way".
  */
 export function parseSqlSubset(sql: string): SubsetParse {
+  const parsed = parseStatement(sql);
+  if (!parsed.ok) return parsed;
+  // One check over the finished intent, so no clause — quoted or not, WHERE,
+  // SET, INSERT or the SELECT list — can carry an operator name past it.
+  const operator = intentColumns(parsed.intent).find(operatorField);
+  if (operator !== undefined) {
+    return {
+      ok: false,
+      error: `Field names may not start with \`$\` on this store (\`${operator}\`): MongoDB reads them as query operators.`,
+    };
+  }
+  return parsed;
+}
+
+function parseStatement(sql: string): SubsetParse {
   const text = sql.trim().replace(/;\s*$/, '');
   if (!text) return { ok: false, error: 'Empty statement.' };
 
@@ -440,9 +485,79 @@ export function parseSqlSubset(sql: string): SubsetParse {
   };
 }
 
-/** Resolve an intent's values against the statement's bind parameters. */
-export function subsetValue(value: SubsetValue, params: readonly unknown[]): unknown {
-  return value.kind === 'literal' ? value.value : (params[value.index] ?? null);
+/**
+ * Resolve an intent's values against the statement's bind parameters.
+ *
+ * A bind parameter is a value, never a query fragment. An object bound into a
+ * MongoDB filter is an operator document: `WHERE name = ?` with
+ * `{"$ne": null}` matched every document and a DELETE emptied the collection.
+ * So by default only a scalar is bound — text, number, boolean, bigint, a
+ * Date, raw bytes or NULL — and an object or array is refused. That default is
+ * every WHERE, and every value on a store with no documents (Redis stored an
+ * object as "[object Object]").
+ *
+ * `document: true` is for a value that is stored, never matched: a MongoDB
+ * INSERT or SET value, where a nested document or array is data (data migrate
+ * copies them). It is still refused if any key, at any depth, starts with `$`.
+ */
+export function subsetValue(
+  value: SubsetValue,
+  params: readonly unknown[],
+  options: { document?: boolean } = {}
+): unknown {
+  if (value.kind === 'literal') return value.value;
+  const bound = params[value.index] ?? null;
+  if (isScalarParam(bound)) return bound;
+  const name = `Bind parameter ${value.index + 1}`;
+  if (!options.document) {
+    const shape = Array.isArray(bound) ? 'an array' : 'an object';
+    throw new Error(
+      `${name} is ${shape}; only scalar values (text, number, boolean, date or NULL) are bound ` +
+        'here, so an object is never read as a query operator.'
+    );
+  }
+  const problem = documentProblem(bound, 0);
+  if (problem) throw new Error(`${name} ${problem}`);
+  return bound;
+}
+
+/** Text, number, boolean, bigint, a Date, raw bytes, or NULL. */
+function isScalarParam(v: unknown): boolean {
+  if (v === null) return true;
+  const t = typeof v;
+  if (t === 'string' || t === 'number' || t === 'boolean' || t === 'bigint') return true;
+  return v instanceof Date || ArrayBuffer.isView(v);
+}
+
+/** MongoDB's own nesting limit; deeper (or cyclic) values are refused. */
+const MAX_DOCUMENT_DEPTH = 100;
+
+/**
+ * Why `v` is not a storable document, or null when it is: plain objects and
+ * arrays of scalars and further documents, no key starting with `$`.
+ */
+function documentProblem(v: unknown, depth: number): string | null {
+  if (isScalarParam(v)) return null;
+  if (depth >= MAX_DOCUMENT_DEPTH) return `nests deeper than ${MAX_DOCUMENT_DEPTH} levels.`;
+  if (Array.isArray(v)) {
+    for (const item of v) {
+      const problem = documentProblem(item, depth + 1);
+      if (problem) return problem;
+    }
+    return null;
+  }
+  const proto = typeof v === 'object' ? Object.getPrototypeOf(v) : undefined;
+  if (proto !== Object.prototype && proto !== null) {
+    return 'holds a value that is not text, a number, a boolean, a date, NULL, an array or a plain object.';
+  }
+  for (const [key, item] of Object.entries(v as Record<string, unknown>)) {
+    if (key.startsWith('$')) {
+      return `holds the key \`${key}\`; a stored document may not carry a key starting with \`$\` (a query operator).`;
+    }
+    const problem = documentProblem(item, depth + 1);
+    if (problem) return problem;
+  }
+  return null;
 }
 
 /**

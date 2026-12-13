@@ -2048,3 +2048,196 @@ describe('a line break in a name cannot escape a generated comment', () => {
     expect(ddl).not.toMatch(/-- {2}/);
   });
 });
+
+describe('MySQL-family view bodies are re-qualified to the target schema', () => {
+  // MySQL stores a view's definition fully qualified with the database it was
+  // created in, in backticks: `demo_a`.`customers`. The remap rewrote bare and
+  // double-quoted qualifiers only, so the target's view kept reading the source.
+  const mapping = { sourceSchema: 'demo_a', targetSchema: 'demo_b' };
+  const body =
+    "select `c`.`id` AS `id`,'demo_a.customers' AS `src`,\"demo_a.x\" AS `dq` " +
+    'from (`demo_a`.`customers` `c` left join `demo_a` . `orders` `o` on((`o`.`customer_id` = `c`.`id`))) ' +
+    'where `c`.`id` in (select `id` from demo_a.vip)';
+  const view = (status: 'ADDED' | 'MODIFIED'): TableDiff => ({
+    tableName: 'V_CUSTOMER_ORDERS',
+    objectType: 'VIEW',
+    status,
+    definition: body,
+    columnDiffs: [],
+    indexDiffs: [],
+    foreignKeyDiffs: [],
+    sourceTable: { objectType: 'VIEW', name: 'v_customer_orders', definition: body, columns: [], indices: [], foreignKeys: [] },
+    ...(status === 'MODIFIED'
+      ? { targetTable: { objectType: 'VIEW', name: 'v_customer_orders', definition: 'select 1', columns: [], indices: [], foreignKeys: [] } }
+      : {}),
+  });
+
+  it.each(['mysql', 'mariadb', 'tidb'])('rewrites backticked and bare qualifiers on %s', (dialect) => {
+    for (const status of ['ADDED', 'MODIFIED'] as const) {
+      const sql = gen.generateMigrationPlan([view(status)], dialect, mapping).flatMap((s) => s.statements).join('\n');
+      expect(sql).toContain('from (`demo_b`.`customers` `c` left join `demo_b` . `orders` `o`');
+      expect(sql).toContain('from demo_b.vip');
+      expect(sql).not.toMatch(/`demo_a`\s*\./);
+      expect(sql).not.toMatch(/\bdemo_a\.vip/);
+    }
+  });
+
+  it('leaves string literals and unrelated identifiers alone', () => {
+    const sql = gen.generateMigrationPlan([view('ADDED')], 'mysql', mapping).flatMap((s) => s.statements).join('\n');
+    // A literal is data, not a reference — "…" is a string in MySQL's default mode.
+    expect(sql).toContain("'demo_a.customers' AS `src`");
+    expect(sql).toContain('"demo_a.x" AS `dq`');
+    expect(sql).toContain('`c`.`id`');
+    expect(sql).toContain('`o`.`customer_id`');
+  });
+
+  it('leaves a same-schema deploy untouched', () => {
+    const sql = gen
+      .generateMigrationPlan([view('ADDED')], 'mysql', { sourceSchema: 'demo_a', targetSchema: 'demo_a' })
+      .flatMap((s) => s.statements)
+      .join('\n');
+    expect(sql).toContain(body);
+  });
+
+  it('rewrites a routine body too', () => {
+    const fn: TableDiff = {
+      tableName: 'FN_COUNT',
+      objectType: 'FUNCTION',
+      status: 'ADDED',
+      columnDiffs: [],
+      indexDiffs: [],
+      foreignKeyDiffs: [],
+      definition:
+        "CREATE FUNCTION `demo_a`.`fn_count`() RETURNS int READS SQL DATA\nBEGIN\n  DECLARE n INT;\n  SELECT COUNT(*) INTO n FROM `demo_a`.`orders` WHERE note <> 'it''s demo_a.orders';\n  RETURN n;\nEND",
+    };
+    const sql = gen.generateMigrationPlan([fn], 'mysql', mapping).flatMap((s) => s.statements).join('\n');
+    expect(sql).toContain('CREATE FUNCTION `demo_b`.`fn_count`()');
+    expect(sql).toContain('FROM `demo_b`.`orders`');
+    expect(sql).toContain("'it''s demo_a.orders'");
+  });
+});
+
+describe('a definition that starts with a comment is emitted runnable', () => {
+  // Catalogs keep what precedes CREATE in the batch: SQL Server's sys.sql_modules
+  // holds the seed's `-- [ADDED function …]` lines. The backstop that keeps a
+  // generated `-- review:` note commented to its last line took the whole
+  // definition for a note and commented out every line of it.
+  const header = '-- [ADDED function called by an ADDED trigger on a MODIFIED table]\n-- Regression for the ordering fix.\n';
+  /** Lines that would run: anything outside a `--` line comment. */
+  const runnable = (stmts: string[]) =>
+    stmts.flatMap((s) => s.split('\n')).filter((l) => l.trim() && !l.trimStart().startsWith('--'));
+
+  const routine = (definition: string, status: 'ADDED' | 'MODIFIED' = 'ADDED'): TableDiff => ({
+    tableName: 'FN_TIER_PRIORITY',
+    objectType: 'FUNCTION',
+    status,
+    definition,
+    columnDiffs: [],
+    indexDiffs: [],
+    foreignKeyDiffs: [],
+    sourceTable: { objectType: 'FUNCTION', name: 'fn_tier_priority', definition, columns: [], indices: [], foreignKeys: [] },
+    ...(status === 'MODIFIED'
+      ? { targetTable: { objectType: 'FUNCTION', name: 'fn_tier_priority', definition: 'x', columns: [], indices: [], foreignKeys: [] } }
+      : {}),
+  });
+
+  const sqlServerFn =
+    header +
+    "CREATE FUNCTION demo_a.fn_tier_priority(@tier NVARCHAR(10))\nRETURNS INT AS\nBEGIN\n  RETURN CASE WHEN @tier IN ('gold', 'vip') THEN 1 ELSE 0 END;\nEND;";
+  const postgresFn =
+    header +
+    "CREATE OR REPLACE FUNCTION demo_a.fn_tier_priority(p_tier VARCHAR)\nRETURNS INT AS $$\nBEGIN\n  RETURN CASE WHEN p_tier IN ('gold', 'vip') THEN 1 ELSE 0 END;\nEND;\n$$ LANGUAGE plpgsql;";
+  const mysqlFn =
+    header +
+    "CREATE FUNCTION fn_tier_priority(p_tier VARCHAR(10)) RETURNS INT DETERMINISTIC\nBEGIN\n  RETURN IF(p_tier IN ('gold', 'vip'), 1, 0);\nEND";
+
+  it.each([
+    ['sqlserver', sqlServerFn, 'CREATE FUNCTION demo_b.fn_tier_priority(@tier NVARCHAR(10))'],
+    ['postgres', postgresFn, 'CREATE OR REPLACE FUNCTION demo_b.fn_tier_priority(p_tier VARCHAR)'],
+    ['mysql', mysqlFn, 'CREATE FUNCTION fn_tier_priority(p_tier VARCHAR(10)) RETURNS INT DETERMINISTIC'],
+  ])('keeps an ADDED and a MODIFIED %s function body intact', (dialect, def, createLine) => {
+    for (const status of ['ADDED', 'MODIFIED'] as const) {
+      const stmts = gen
+        .generateMigrationPlan([routine(def, status)], dialect, { sourceSchema: 'demo_a', targetSchema: 'demo_b' })
+        .flatMap((s) => s.statements);
+      const lines = runnable(stmts);
+      expect(lines).toContain(createLine);
+      expect(lines).toContain('BEGIN');
+      expect(stmts.join('\n')).not.toMatch(/^-- (CREATE|BEGIN|RETURNS|END)/m);
+    }
+  });
+
+  it('keeps a SQL Server trigger added inside a table ALTER intact', () => {
+    const trigger =
+      '-- [ADDED trigger]\nCREATE TRIGGER demo_a.trg_customer_tier\nON demo_a.customers AFTER INSERT AS\nBEGIN\n  SET NOCOUNT ON;\nEND;';
+    const table: TableDiff = {
+      tableName: 'CUSTOMERS',
+      objectType: 'TABLE',
+      status: 'MODIFIED',
+      columnDiffs: [],
+      indexDiffs: [],
+      foreignKeyDiffs: [],
+      triggerDiffs: [{ name: 'TRG_CUSTOMER_TIER', status: 'ADDED', source: { name: 'trg_customer_tier', definition: trigger } }],
+    };
+    const stmts = gen
+      .generateMigrationPlan([table], 'sqlserver', { sourceSchema: 'demo_a', targetSchema: 'demo_b' })
+      .flatMap((s) => s.statements);
+    const lines = runnable(stmts);
+    expect(lines).toContain('CREATE TRIGGER demo_b.trg_customer_tier');
+    expect(lines).toContain('ON demo_b.customers AFTER INSERT AS');
+  });
+
+  it('still keeps a generated review note commented to its last line', () => {
+    // The backstop must keep working for the notes it was written for.
+    const diff: TableDiff = {
+      tableName: 'x',
+      objectType: 'TABLE',
+      status: 'MODIFIED',
+      indexDiffs: [],
+      foreignKeyDiffs: [],
+      columnDiffs: [
+        {
+          name: 'col',
+          status: 'MODIFIED',
+          source: { name: 'col', type: 'TEXT\nDROP TABLE victim; --', nullable: false, primaryKey: false },
+          target: { name: 'col', type: 'INTEGER', nullable: true, primaryKey: false },
+        },
+      ],
+    };
+    const lines = runnable(gen.generateMigrationPlan([diff], 'sqlite').flatMap((s) => s.statements));
+    expect(lines.some((l) => /DROP TABLE victim/i.test(l))).toBe(false);
+  });
+});
+
+describe('ClickHouse Nullable(T) -> T is not run as a plain MODIFY COLUMN', () => {
+  const diff = (sourceNullable: boolean, targetNullable: boolean): TableDiff => ({
+    tableName: 'EVENTS',
+    objectType: 'TABLE',
+    status: 'MODIFIED',
+    indexDiffs: [],
+    foreignKeyDiffs: [],
+    columnDiffs: [
+      {
+        name: 'AMOUNT',
+        status: 'MODIFIED',
+        source: { name: 'amount', type: 'Int64', nullable: sourceNullable, primaryKey: false },
+        target: { name: 'amount', type: 'Int32', nullable: targetNullable, primaryKey: false },
+      },
+    ],
+    sourceTable: tableSchema({ name: 'events', columns: [] }),
+    targetTable: tableSchema({ name: 'events', columns: [] }),
+  });
+  const run = (d: TableDiff) =>
+    gen.generateMigrationPlan([d], 'clickhouse', { targetSchema: 'demo_b' }).flatMap((s) => s.statements);
+  const executable = (stmts: string[]) => stmts.filter((s) => !s.trimStart().startsWith('--'));
+
+  it('emits a review note, nothing executable, when the target column is Nullable', () => {
+    const stmts = run(diff(false, true));
+    expect(executable(stmts)).toEqual([]);
+    expect(stmts.join('\n')).toMatch(/-- review:/);
+  });
+
+  it('keeps a Nullable column Nullable on a type change', () => {
+    expect(run(diff(true, true))).toEqual(['ALTER TABLE demo_b.events MODIFY COLUMN amount Nullable(Int64);']);
+  });
+});
