@@ -67,15 +67,127 @@ Each dialect lives in `providers/<name>/<name>.sql-dialect.ts`.
   (e.g. `orders` before `order_items`). Cycles broken arbitrarily.
 - **Drop order in ALTER**: drop FK constraints → drop indexes → column changes →
   re-add PK → re-add indexes → re-add FKs → triggers. Don't reorder casually.
+- **Drop order across phases** (`inboundDependentDrops`): the DROP phase runs
+  before the ALTER phase, which is where a *surviving* table loses its FK,
+  trigger or column. So a removed table's DROP step first drops the REMOVED /
+  MODIFIED FKs of surviving tables that point at it, and a removed routine's
+  DROP step first drops surviving tables' REMOVED / MODIFIED triggers whose
+  definition names it; the ALTER phase then skips those (`preDropped`) — Oracle
+  and SQL Server have no `DROP CONSTRAINT IF EXISTS`. Removed TYPEs and
+  SEQUENCEs are planned after the ALTER phase (a surviving column can still use
+  the type, or default to the sequence, until its ALTER), and the script shows
+  them in a closing `DROP REMOVED TYPES AND SEQUENCES` section. Removed
+  procedural objects drop triggers → views (a view that reads another first) →
+  routines. Without this, Oracle failed with ORA-02449 after ten committed
+  DROPs (2026-12-07), and PostgreSQL dropped a table before the FK, a function
+  before its trigger and a type before its column.
 - **Defaults**: provider must hand back a *renderable* default (quoted for string
   types). Cross-dialect, a default expression is flagged `-- review:` not emitted.
 - **Cross-dialect procedural objects** (VIEW/FUNCTION/PROCEDURE/TRIGGER) are emitted
   as a `MANUAL REVIEW REQUIRED` comment block, never auto-translated.
+- **Catalog definitions are emitted whole**, comments included. A routine or
+  trigger definition can open with `--` lines (SQL Server keeps everything before
+  CREATE in the batch), so it is pushed through `definitionStatement`, which
+  exempts it from the `keepCommentCommented` backstop — that backstop once
+  commented out every line of such a definition and the step "succeeded" without
+  creating anything.
+- **Schema remap** (`remapSchema`): `src.` → `tgt.` in bare, `"…"`, `` `…` `` and
+  `[…]` form. On MySQL/MariaDB/TiDB only the text outside string literals is
+  rewritten (`'…'` and `"…"` are data there); elsewhere literals are rewritten too,
+  because PostgreSQL writes a sequence reference as `'demo_a.seq'::regclass`.
+
+## Connections, pools and transactions (adapters in `@foxschema/db`)
+
+`acquire(…, pooled)`: `pooled: false` is a connection of the caller's own
+(a migration, an SQL editor session), closed on release; `pooled: true` is
+borrowed and handed back. **No pool in use resets a connection on release**, so
+a borrowed connection must never go back inside a transaction (P0-9,
+2026-12-07). What each adapter does, and what the driver gives it to go on:
+
+- **PostgreSQL / Redshift / CockroachDB / YugabyteDB** (`pg`): `pg.Pool` does
+  not reset a released client — one released inside `BEGIN` (or in a failed
+  transaction) stays there for the next borrower. The client knows its state
+  from ReadyForQuery (`getTransactionStatus()`: `I`/`T`/`E`); `release`
+  destroys a client in `T` or `E`. `pooled: false` is a `pg.Client`.
+- **MySQL / MariaDB / TiDB** (`mysql2`): the pool does not reset either, and
+  mysql2 keeps no transaction flag. Every OK packet carries the server status
+  (`SERVER_STATUS_IN_TRANS` 1, `SERVER_STATUS_AUTOCOMMIT` 2); the adapter keeps
+  the last one on the connection. A SELECT carries none — under
+  `autocommit = 0` it opens a transaction the client never hears about, so
+  autocommit off counts as dirty and reports `unknown`. `release` destroys a
+  pooled connection that is in a transaction, has autocommit off, or ran
+  `LOCK TABLES` / `LOCK INSTANCE` / `FLUSH … WITH READ LOCK` / `XA START`
+  (locks that outlive the statement; read from the text). `pooled: false` is
+  `createConnection`, ended on release; it gets an `'error'` listener
+  (`guardClientErrors`) — an editor session holds it idle for minutes, and a
+  KILL or `wait_timeout` emits `'error'` with no command to fail, which
+  unheard killed the API process.
+- **SQL Server / Azure SQL** (`mssql`): there is no connection object to hold —
+  each `Request` runs on whichever pooled connection is free. A session
+  therefore gets a **pool of exactly one** connection (`pooled: false`),
+  closed on release. **mssql 12.x `connect()` opens a test connection and
+  destroys it** before the pool exists, and the session's own connection is
+  only opened by the first request — so `beforeConnect` fires twice on a
+  healthy pool and counting connects is wrong. `acquire` runs
+  `SELECT @@SPID` to establish the session; a connect after that, or the
+  session's tedious connection found `closed`/`hasError` before a statement,
+  means the driver replaced a dropped session, and the handle refuses to run
+  on (checked before the request, or the pool would quietly open a fresh
+  session and run there). **`Request.query()` always goes through
+  `sp_executesql`**, parameters or not: `BEGIN TRAN` alone fails with
+  "Transaction count after EXECUTE indicates a mismatching number of BEGIN and
+  COMMIT statements", and a `SET`, `USE` or `#temp` table ends with the call.
+  On a dedicated handle a statement without parameters goes as a batch
+  (`request.batch()`, tedious `execSqlBatch`); batch returns no `columns`, the
+  recordset carries them. The shared pool keeps `sp_executesql` so one
+  borrower's `SET` never reaches the next. On the **shared** pool,
+  `release` is wrapped: a connection that comes back with tedious'
+  `inTransaction` set (from the server's begin/commit/rollback ENVCHANGE
+  tokens — sees `BEGIN TRAN` as SQL and `IMPLICIT_TRANSACTIONS`) is closed, so
+  SQL Server rolls it back and validate-on-acquire replaces it. An adapter
+  transaction still open on release is rolled back (mssql's `Transaction`
+  keeps its connection checked out until it ends).
+- **Oracle** (`oracledb`): there is no `BEGIN`. A transaction starts with the
+  first DML (or `SET TRANSACTION`), and node-oracledb defaults `autoCommit` to
+  false, so the adapter autocommits every statement outside
+  `beginTransaction … commit/rollback`. `connection.close()` rolls back
+  uncommitted work, for a pooled connection as for a standalone one, so
+  release needs no rollback of its own — it must only never commit. A
+  dedicated `getConnection` takes the same `connectTimeout` as the pool.
+  Because each statement commits on its own, a `ROLLBACK` after an `UPDATE`
+  undoes nothing; the editor says so (a notice) and points at
+  `SET TRANSACTION …`, which opens a transaction the adapter keeps. A
+  `SET TRANSACTION` that fails must put the adapter back to autocommit.
+- **Db2** (`ibm_db`): Db2 SQL has no `BEGIN` and ODBC autocommits; only the
+  adapter's `beginTransaction` (autocommit off) opens one, and ibm_db flags it
+  in `db.conn.inTransaction`. ibm_db's pooled `close()` fires a rollback
+  without waiting and pools the connection at once; a raw `close()` is
+  `SQLDisconnect`, which Db2 CLI refuses (SQLSTATE 25000) while a
+  manual-commit transaction is open. `release` rolls back, and waits, first.
+- **SQLite** (`better-sqlite3`) and **DuckDB**: one cached handle per file is
+  shared by every caller, so a `BEGIN` on it takes everyone in. A dedicated
+  caller gets a handle (DuckDB: a connection on the shared instance) of its
+  own, closed on release. better-sqlite3 reads the engine's state
+  (`db.inTransaction`).
+- **SQLite creates a view over a column that does not exist** and only fails
+  when it is read — `PRAGMA table_info(view)` throws "no such column". The
+  provider loads such a view with no columns instead of failing the schema.
+- **ClickHouse, Redis, MongoDB**: no transactions through Fox (ClickHouse is
+  stateless HTTP; Redis and MongoDB statements come from `parseSqlSubset`,
+  and MongoDB transactions need a replica set) — begin/commit/rollback are
+  no-ops and there is nothing to reset.
+- `transactionState(connection)` (optional, read by
+  `ConnectionFactory.transactionState`): pg, SQLite, MySQL family (from OK
+  packets), SQL Server (dedicated handles only) and Db2 answer; the others
+  return `unknown` and the caller falls back to the statement text.
 
 ## Per-dialect notes
 
 ### MySQL / MariaDB (`mysql.sql-dialect.ts`, shared)
 - Case-sensitive table names on Linux — see casing invariant above.
+- `VIEW_DEFINITION` is fully qualified with the database the view was created in,
+  in backticks (`` `demo_a`.`customers` ``). The generator's remap has to catch the
+  backticked form or the target's views keep reading the source database.
 - PK constraint is always named `PRIMARY`; `renderCreateTable` skips the
   `CONSTRAINT <name>` clause for that reserved name.
 - `modifyColumnStatements` = `MODIFY COLUMN` and **must re-state** `NOT NULL` +
@@ -128,6 +240,13 @@ Each dialect lives in `providers/<name>/<name>.sql-dialect.ts`.
   `TRIGGER_TYPE` (BEFORE/AFTER/INSTEAD OF, EACH ROW) + `TRIGGERING_EVENT`.
 - `dropForeignKeyStatement` ⇒ plain `ALTER TABLE t DROP CONSTRAINT name` (Oracle has
   no `IF EXISTS`; a missing FK is a real error to surface).
+- `dropTableStatement` ⇒ `DROP TABLE … CASCADE CONSTRAINTS`. Without it a table
+  another table references fails with ORA-02449 — and since Oracle DDL
+  autocommits, every drop before it in the plan is already permanent. It drops
+  only the referencing FK constraints (views over the table go invalid, they
+  are not dropped). The generator drops the FKs of tables it keeps first; this
+  covers tables outside the plan, e.g. a selective revert (SQL Server does the
+  same with `preDropTableStatements`).
 
 ### DB2 (`db2.sql-dialect.ts`) — primary target
 - **Reorg-pending**: `DROP COLUMN` (and some type changes) leave the table in a state
@@ -137,6 +256,13 @@ Each dialect lives in `providers/<name>/<name>.sql-dialect.ts`.
   can write to. `postColumnChangeStatements` emits
   `CALL SYSPROC.ADMIN_CMD('REORG TABLE …')` before the keys/indexes are rebuilt.
   Bare `REORG TABLE` is a CLP command, not SQL, and cannot be sent over a connection.
+- **ADMIN_CMD commits**: `CALL SYSPROC.ADMIN_CMD(…)` commits the open unit of work,
+  so once that REORG has run, ROLLBACK cannot undo the steps before it. The
+  migration executor asks `statementCommitsImplicitly` (`@foxschema/sql`,
+  `modules/sql-text/implicit-commit.ts`, re-exported by `@foxschema/db`) and
+  reports those steps as committed instead of "rolled back — target unchanged";
+  the server refuses ADMIN_CMD in a multi-statement One transaction run, and the
+  editor, reading the same rule, runs such a batch statement by statement.
 - **Index reorg (Utils / Edit table):** Db2 cannot reorganise a single index
   (`REORG INDEX name` → SQL0270N reason 89). Defrag emits
   `CALL SYSPROC.ADMIN_CMD('REORG INDEXES ALL FOR TABLE …')` then `RUNSTATS`
@@ -169,6 +295,14 @@ Each dialect lives in `providers/<name>/<name>.sql-dialect.ts`.
 ### ClickHouse (`clickhouse.sql-dialect.ts`)
 - A sorting-key column cannot be renamed or retyped. `MODIFY COLUMN` keeps the default and comment; a nullable column must stay `Nullable(T)` — `LowCardinality(Nullable(T))` for dictionary encoding — or its NULLs fail to convert.
 - `nullableTypeWrapper` ⇒ `Nullable(T)`; generator skips `NULL`/`NOT NULL` keywords.
+- The provider unwraps `Nullable(T)` into `type: T, nullable: true`, so
+  `modifyColumnStatements` re-wraps the type itself (MODIFY replaces the type).
+  **`Nullable(T)` → `T` is a `-- review:` note, never DDL**: the mutation fails on
+  the first NULL and stays queued, leaving the table unreadable until it is killed,
+  and `MODIFY … DEFAULT x` does not fill existing NULLs. The note gives the
+  `ALTER TABLE … UPDATE c = <value> WHERE c IS NULL` → MODIFY sequence.
+- Column `DEFAULT`s are not emitted on CREATE TABLE / ADD COLUMN (the generator's
+  `nullableTypeWrapper` branch skips them along with `NOT NULL`) — known gap.
 - **No table-level `PRIMARY KEY` constraint.** ClickHouse only allows `CHECK` /
   `ASSUME` inside the column list; `CONSTRAINT PRIMARY_KEY PRIMARY KEY (id)` is
   `Syntax error … Expected one of: CHECK, ASSUME`. `inlinePrimaryKeyConstraint`
@@ -209,6 +343,11 @@ Each dialect lives in `providers/<name>/<name>.sql-dialect.ts`.
 - **TiDB** (`tiDb/`) is MySQL compatible: `.sql-dialect.ts` **re-exports `mysqlSqlDialect`**,
   provider **subclasses `MysqlProvider`**, aliases the **`mysql2` adapter**.
 - Only settings differ (label + default port: Cockroach 26257, Yugabyte 5433, TiDB 4000).
+- **TiDB `information_schema.STATISTICS.NON_UNIQUE` is a VARCHAR**: mysql2 returns
+  `"0"` / `"1"` where MySQL returns `0` / `1`. The shared MySQL provider compares
+  it as a number; `=== 0` read every TiDB UNIQUE index as plain, so the
+  migration emitted `CREATE INDEX` (duplicates then went in) and Index Advisor,
+  Index Management and the Health Scorecard offered to drop unique indexes.
 - These have **no per-dialect DDL overrides yet** — they inherit the base strategy.
   Add method overrides on the subclass (as `MariadbProvider` refines roles/sequences)
   or a standalone `.sql-dialect.ts` only when a real divergence surfaces.

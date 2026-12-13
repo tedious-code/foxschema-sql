@@ -88,9 +88,9 @@ function oracleMajor(version?: string): number {
   return parseInt(version.split('.')[0], 10) || 0;
 }
 
-function oracleDrop(keyword: string, name: string, sqlcode: number, version?: string): string {
-  if (oracleMajor(version) >= 23) return `DROP ${keyword} IF EXISTS ${name};`;
-  const safe = name.replace(/'/g, "''");
+function oracleDrop(keyword: string, name: string, sqlcode: number, version?: string, suffix = ''): string {
+  if (oracleMajor(version) >= 23) return `DROP ${keyword} IF EXISTS ${name}${suffix};`;
+  const safe = `${name}${suffix}`.replace(/'/g, "''");
   // No trailing "/" — that's a SQL*Plus script terminator; the driver executes
   // the anonymous block directly and rejects the "/" (ORA-06550). The final
   // "END;" semicolon is required and preserved (the executor keeps it for
@@ -195,9 +195,16 @@ export const oracleSqlDialect: SqlDialect = {
     return `CREATE OR REPLACE TRIGGER ${trg.name}\n${timing} ${event} ON ${qualifiedTable}${forEachRow}\n${trg.definition.trim()};`;
   },
 
-  // ORA-00942 = table or view does not exist
+  // ORA-00942 = table or view does not exist.
+  // CASCADE CONSTRAINTS drops the foreign keys of other tables that reference
+  // this one (only those — views over it are left, invalid, not dropped).
+  // Without it a referenced table fails with ORA-02449, and because Oracle DDL
+  // autocommits, every drop the plan ran before it is already permanent. The
+  // generator drops the FKs of tables it keeps first (`inboundDependentDrops`);
+  // this covers tables outside the plan, e.g. a selective revert. SQL Server
+  // does the same with `preDropTableStatements`.
   dropTableStatement(name: string, version?: string): string {
-    return oracleDrop('TABLE', name, -942, version);
+    return oracleDrop('TABLE', name, -942, version, ' CASCADE CONSTRAINTS');
   },
 
   // ORA-00942 = view does not exist (same code)

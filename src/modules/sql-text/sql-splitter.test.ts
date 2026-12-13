@@ -466,9 +466,13 @@ describe('isWriteStatement / firstKeyword', () => {
     }
   });
   it('classifies reads and no-keyword text as non-writes', () => {
-    for (const r of ['SELECT 1;', 'WITH x AS (SELECT 1) SELECT * FROM x;', 'EXPLAIN DELETE FROM t;', '???']) {
+    for (const r of ['SELECT 1;', 'WITH x AS (SELECT 1) SELECT * FROM x;', '???']) {
       expect(isWriteStatement(r)).toBe(false);
     }
+    // Plain EXPLAIN only plans on Postgres. SQL Server has no EXPLAIN and runs
+    // the DELETE after it, so a dialect we cannot name reads it as a write.
+    expect(isWriteStatement('EXPLAIN DELETE FROM t;', 'postgres')).toBe(false);
+    expect(isWriteStatement('EXPLAIN DELETE FROM t;')).toBe(true);
   });
   it('classifies EXPLAIN ANALYZE of a write as a write (plan is executed)', () => {
     for (const w of [
@@ -488,7 +492,7 @@ describe('isWriteStatement / firstKeyword', () => {
     // ANALYZE of a read stays a read; plain EXPLAIN of a write stays non-write.
     expect(isWriteStatement('EXPLAIN ANALYZE SELECT 1;')).toBe(false);
     expect(isWriteStatement('EXPLAIN ANALYZE VERBOSE SELECT 1;')).toBe(false);
-    expect(isWriteStatement('EXPLAIN (BUFFERS) DELETE FROM t;')).toBe(false);
+    expect(isWriteStatement('EXPLAIN (BUFFERS) DELETE FROM t;', 'postgres')).toBe(false);
   });
   it('classifies CALL/EXEC/DO/COPY/REFRESH as writes (RBAC fail-closed)', () => {
     for (const w of [
@@ -525,7 +529,7 @@ describe('isMutatingDmlStatement / dmlLacksWhere', () => {
     expect(isMutatingDmlStatement('INSERT INTO t VALUES (1);')).toBe(false);
     expect(isMutatingDmlStatement('SELECT 1;')).toBe(false);
     // Plain EXPLAIN is planning-only; EXPLAIN ANALYZE executes the DML.
-    expect(isMutatingDmlStatement('EXPLAIN DELETE FROM t;')).toBe(false);
+    expect(isMutatingDmlStatement('EXPLAIN DELETE FROM t;', 'postgres')).toBe(false);
     expect(isMutatingDmlStatement('EXPLAIN ANALYZE DELETE FROM t;')).toBe(true);
     expect(isMutatingDmlStatement('EXPLAIN ANALYZE VERBOSE DELETE FROM t;')).toBe(true);
     expect(isMutatingDmlStatement('EXPLAIN (ANALYZE, BUFFERS) UPDATE t SET x = 1;')).toBe(true);

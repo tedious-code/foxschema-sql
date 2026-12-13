@@ -173,6 +173,12 @@ function parseClickHouseType(raw: string) {
   return { ...parsed, raw: raw.trim() };
 }
 
+/** `Nullable(T)` for a nullable column, `T` otherwise; an already wrapped type is kept. */
+function wrapNullable(typeSql: string, nullable: boolean): string {
+  if (!nullable) return typeSql;
+  return /^Nullable\s*\(/i.test(typeSql.trim()) ? typeSql : `Nullable(${typeSql})`;
+}
+
 export const clickHouseSqlDialect: SqlDialect = {
   // ClickHouse has no auto-increment / identity concept
   identityClause(_c: ColumnSpec): string {
@@ -183,8 +189,24 @@ export const clickHouseSqlDialect: SqlDialect = {
     return `ALTER TABLE ${tableName} ADD COLUMN ${colDef};`;
   },
 
-  modifyColumnStatements(tableName: string, colName: string, col: ColumnSpec): string[] {
-    return [`ALTER TABLE ${tableName} MODIFY COLUMN ${colName} ${col.type};`];
+  modifyColumnStatements(tableName: string, colName: string, col: ColumnSpec, currentNullable?: boolean): string[] {
+    // `col.type` is the inner type (the provider unwraps Nullable(T) into the
+    // `nullable` flag), so the wrapper is put back here: MODIFY COLUMN replaces
+    // the type, and leaving it off turned every retyped nullable column into T.
+    //
+    // Nullable(T) → T is not emitted at all. ClickHouse runs it as a mutation
+    // that fails on the first NULL and stays queued — the table cannot be read
+    // until it is killed — and the migration reports that as one failed step.
+    // `MODIFY COLUMN … DEFAULT x` does not fill existing NULLs, and the fill
+    // value is the user's call, so this is a note, not DDL.
+    if (!col.nullable && currentNullable === true) {
+      return [
+        `-- review: ${tableName}.${colName}: ClickHouse cannot convert Nullable(${col.type}) to ${col.type} while the column holds NULLs ` +
+          `(the mutation fails and blocks the table). Fill them first — ALTER TABLE ${tableName} UPDATE ${colName} = <value> WHERE ${colName} IS NULL — ` +
+          `wait for the mutation to finish, then run ALTER TABLE ${tableName} MODIFY COLUMN ${colName} ${col.type}.`,
+      ];
+    }
+    return [`ALTER TABLE ${tableName} MODIFY COLUMN ${colName} ${wrapNullable(col.type, col.nullable)};`];
   },
 
   dropColumnStatement(tableName: string, colName: string): string {
@@ -237,10 +259,7 @@ export const clickHouseSqlDialect: SqlDialect = {
   },
 
   // ClickHouse uses Nullable(T) wrapper instead of NULL / NOT NULL keywords.
-  nullableTypeWrapper(typeSql: string, nullable: boolean): string {
-    if (!nullable) return typeSql;
-    return /^Nullable\s*\(/i.test(typeSql.trim()) ? typeSql : `Nullable(${typeSql})`;
-  },
+  nullableTypeWrapper: wrapNullable,
 
   ...types,
   parseType: parseClickHouseType,

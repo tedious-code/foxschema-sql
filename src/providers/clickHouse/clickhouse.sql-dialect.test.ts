@@ -80,3 +80,30 @@ describe('clickHouseSqlDialect CREATE TABLE suffix', () => {
     expect(clickHouseSqlDialect.engineChangeStatements?.('coupons', src, tgt)).toEqual([]);
   });
 });
+
+describe('clickHouseSqlDialect MODIFY COLUMN keeps NULLs convertible', () => {
+  // The provider unwraps Nullable(T) to T and carries nullability as a flag,
+  // so `col.type` is always the inner type.
+  const modify = (nullable: boolean, currentNullable?: boolean, type = 'Int64') =>
+    clickHouseSqlDialect.modifyColumnStatements('demo_b.t', 'qty', { type, nullable }, currentNullable);
+
+  it('keeps a nullable column Nullable(T) when only its type changes', () => {
+    expect(modify(true, true)).toEqual(['ALTER TABLE demo_b.t MODIFY COLUMN qty Nullable(Int64);']);
+  });
+
+  it('makes a non-nullable column nullable in place', () => {
+    expect(modify(true, false)).toEqual(['ALTER TABLE demo_b.t MODIFY COLUMN qty Nullable(Int64);']);
+  });
+
+  it('retypes a non-nullable column in place', () => {
+    expect(modify(false, false)).toEqual(['ALTER TABLE demo_b.t MODIFY COLUMN qty Int64;']);
+  });
+
+  it('does not emit a plain MODIFY for Nullable(T) -> T', () => {
+    // A NULL cannot convert to T: the mutation fails on the first one and stays
+    // stuck, and the table cannot be read until it is killed.
+    const out = modify(false, true);
+    expect(out.every((s) => s.trimStart().startsWith('--'))).toBe(true);
+    expect(out.join('\n')).toMatch(/^-- review: .*Nullable/);
+  });
+});

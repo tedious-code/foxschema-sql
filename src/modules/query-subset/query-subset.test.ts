@@ -274,3 +274,108 @@ describe('predicate groups', () => {
     expect(err('UPDATE t SET (a = 1) WHERE id = 2')).toMatch(/assignments/);
   });
 });
+
+/**
+ * MongoDB reads a `$` key in a filter as an operator: `WHERE $comment = 'x'`
+ * became `{ $comment: 'x' }`, which matches every document, and a DELETE
+ * emptied the collection. `$where` ran server-side JavaScript. A field name
+ * may not start with `$` in any segment, quoted or not, in any clause.
+ */
+describe('refuses a field name that MongoDB would read as an operator', () => {
+  const operatorNames: Array<[string, string]> = [
+    ['DELETE WHERE $comment', "DELETE FROM t WHERE $comment = 'x'"],
+    ['DELETE WHERE $expr', 'DELETE FROM t WHERE $expr = TRUE'],
+    ['DELETE WHERE $where', "DELETE FROM t WHERE $where = 'sleep(1500) || false'"],
+    ['quoted "$expr"', 'DELETE FROM t WHERE "$expr" = TRUE'],
+    ['backticked `$expr`', 'DELETE FROM t WHERE `$expr` = TRUE'],
+    ['nested a.$where', "DELETE FROM t WHERE a.$where = 'x'"],
+    ['quoted nested "a.$where"', `DELETE FROM t WHERE "a.$where" = 'x'`],
+    ['AND after a real predicate', "DELETE FROM t WHERE id = 1 AND $comment = 'x'"],
+    ['inside a predicate group', "SELECT * FROM t WHERE ($expr = TRUE)"],
+    ['SELECT WHERE', 'SELECT * FROM t WHERE $expr = TRUE'],
+    ['UPDATE WHERE', "UPDATE t SET a = 1 WHERE $comment = 'x'"],
+    ['UPDATE SET', 'UPDATE t SET $expr = 1 WHERE id = 1'],
+    ['UPDATE SET nested', 'UPDATE t SET a.$inc = 1 WHERE id = 1'],
+    ['INSERT column', "INSERT INTO t ($expr, name) VALUES (1, 'x')"],
+    ['INSERT quoted column', `INSERT INTO t ("$expr", name) VALUES (1, 'x')`],
+    ['INSERT quoted nested column', `INSERT INTO t ("a.$set", name) VALUES (1, 'x')`],
+    ['SELECT column', 'SELECT $where FROM t'],
+    ['SELECT quoted column', 'SELECT "$where", id FROM t'],
+  ];
+
+  for (const [label, sql] of operatorNames) {
+    it(`refuses ${label}`, () => {
+      expect(err(sql), sql).toMatch(/may not start with `\$`/);
+    });
+  }
+
+  it('still reads $n placeholders, and a $ inside a name', () => {
+    expect(ok('DELETE FROM t WHERE k = $1')).toMatchObject({ where: [{ column: 'k', value: { kind: 'param', index: 0 } }] });
+    expect(ok("SELECT * FROM t WHERE a$b = '$x'")).toMatchObject({
+      where: [{ column: 'a$b', value: { kind: 'literal', value: '$x' } }],
+    });
+  });
+});
+
+/**
+ * A bind parameter is a value, never a query fragment. An object bound into a
+ * MongoDB filter is an operator document: `WHERE name = ?` with
+ * `{"$ne": null}` matched — and deleted — every document.
+ */
+describe('binds only scalar parameters', () => {
+  it.each([
+    ['an operator object', { $ne: null }],
+    ['another operator object', { $gt: '' }],
+    ['a plain object', { a: 1 }],
+    ['an array', ['a', 'b']],
+    ['an empty object', {}],
+  ])('refuses %s, naming the rule', (_label, param) => {
+    expect(() => subsetValue({ kind: 'param', index: 0 }, [param])).toThrow(/parameter 1 .*scalar/i);
+  });
+
+  it.each([
+    ['text', 'x'],
+    ['a number', 42],
+    ['a boolean', false],
+    ['a bigint', 9007199254740993n],
+    ['a date', new Date('2026-12-07T00:00:00Z')],
+    ['bytes', new Uint8Array([1, 2])],
+  ])('passes %s through unchanged', (_label, param) => {
+    expect(subsetValue({ kind: 'param', index: 0 }, [param])).toBe(param);
+  });
+
+  it('a missing or null parameter is still NULL', () => {
+    expect(subsetValue({ kind: 'param', index: 0 }, [null])).toBeNull();
+    expect(subsetValue({ kind: 'param', index: 3 }, [])).toBeNull();
+  });
+});
+
+/**
+ * A MongoDB INSERT / SET value is stored, never matched, so a nested document
+ * or array is data (data migrate copies them) — unless it carries a `$` key,
+ * at any depth.
+ */
+describe('binds a stored document only when asked, and never one with a $ key', () => {
+  const p0 = { kind: 'param', index: 0 } as const;
+
+  it.each([
+    ['a nested document', { city: 'Oslo', geo: { lat: 59.9, tags: ['a', { b: 1 }] } }],
+    ['an array', ['a', 2, null, new Date(0)]],
+    ['an empty document', {}],
+    ['a key with a $ inside it', { a$b: 1 }],
+  ])('stores %s as written', (_label, param) => {
+    expect(subsetValue(p0, [param], { document: true })).toBe(param);
+  });
+
+  it.each([
+    ['a top-level operator', { $expr: 1 }],
+    ['a nested operator', { a: { b: { $gt: '' } } }],
+    ['an operator inside an array', [{ ok: 1 }, { $where: 'sleep(1)' }]],
+  ])('refuses %s', (_label, param) => {
+    expect(() => subsetValue(p0, [param], { document: true })).toThrow(/key starting with `\$`/);
+  });
+
+  it('refuses a value that is not a plain document', () => {
+    expect(() => subsetValue(p0, [new Map([['a', 1]])], { document: true })).toThrow(/plain object/);
+  });
+});

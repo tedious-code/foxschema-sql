@@ -73,15 +73,14 @@ describe('known gaps — dialect syntax the splitter cannot see', () => {
     expect(parts('BEGIN NULL; END;')).toHaveLength(1);
   });
 
-  it('records what the GO gap does to write classification', () => {
-    // Documented rather than asserted as correct: because the batch never
-    // splits, a DELETE after GO sits inside a statement whose leading verb is
-    // SELECT, and the whole thing reads as a non-write. It is not executable
-    // either — the server rejects GO — so this misleads the confirmation
-    // dialog without putting data at risk. Fixing the split fixes this too.
+  it('a DELETE after GO is still seen as a write', () => {
+    // The editor's cells still do not split on GO. The classifiers read a
+    // T-SQL batch's statements without needing a `;` (tsql-batch.ts), so the
+    // DELETE after GO counts — on SQL Server, and on a dialect we cannot name.
     const script = 'SELECT 1\nGO\nDELETE FROM accounts\nGO';
     expect(parts(script)).toHaveLength(1);
-    expect(isWriteStatement(script)).toBe(false);
+    expect(isWriteStatement(script, 'sqlserver')).toBe(true);
+    expect(isWriteStatement(script)).toBe(true);
   });
 });
 
