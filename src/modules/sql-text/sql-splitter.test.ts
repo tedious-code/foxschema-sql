@@ -912,9 +912,14 @@ describe('sqlStatementCategory (RBAC buckets)', () => {
 
   it('row changes are dml', () => {
     for (const s of ['INSERT INTO t VALUES (1)', 'UPDATE t SET a=1', 'DELETE FROM t',
-                     'MERGE INTO t USING s ON (1=1)', "LOAD DATA INFILE '/x' INTO TABLE t"]) {
+                     'MERGE INTO t USING s ON (1=1)', 'COPY t FROM STDIN']) {
       expect(cat(s), s).toBe('dml');
     }
+  });
+
+  it('a load through a server file is a row change that also needs ddl', () => {
+    // LOAD DATA INFILE reads a file on the database host (sql-splitter.side-effects.test.ts).
+    expect(sqlStatementCategories("LOAD DATA INFILE '/x' INTO TABLE t")).toEqual(['dml', 'ddl']);
   });
 
   it('schema changes are ddl', () => {

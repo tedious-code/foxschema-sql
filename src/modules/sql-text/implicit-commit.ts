@@ -14,10 +14,10 @@
  */
 import { PROVIDER_SETTINGS, dialectHasTransactions } from '../../providers/provider-settings.js';
 import {
+  categoriesBySyntax,
   firstKeyword,
   isTransactionControl,
   splitSqlStatements,
-  sqlStatementCategories,
   statementsSentByAnyReading,
   stripSqlStringsAndComments,
 } from './sql-splitter.js';
@@ -130,7 +130,9 @@ export function implicitCommitReason(dialect: string, sql: string): string | nul
       continue;
     }
     if (leavesTransactionOpen(key, text)) continue;
-    const categories = sqlStatementCategories(text, key);
+    // By syntax: a side-effect read (`SELECT LOAD_FILE(…)`) or a file load
+    // needs schema power to run, but commits nothing.
+    const categories = categoriesBySyntax(text, key);
     if (categories.includes('ddl') || categories.includes('grant')) {
       return key === 'cockroachdb'
         ? `${name} commits DDL immediately (autocommit_before_ddl is on by default).`
