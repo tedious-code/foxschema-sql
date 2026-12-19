@@ -181,6 +181,78 @@ a borrowed connection must never go back inside a transaction (P0-9,
   packets), SQL Server (dedicated handles only) and Db2 answer; the others
   return `unknown` and the caller falls back to the statement text.
 
+### Reads that are not reads, and read-only sessions (security audit 2026-12)
+
+A SELECT can kill sessions, read server files, run programs or reach other
+servers through a function call. The classifier (`sql-text/side-effects.ts`)
+prices these as `ddl` on top of their verb, per dialect, by the called name
+(schema/package-qualified or quoted too): PostgreSQL family
+`pg_terminate_backend` / `pg_cancel_backend` / `pg_reload_conf` /
+`pg_read_file` / `pg_ls_*` / `lo_import` / `lo_export` / `dblink*` /
+`set_config` / `nextval` / `setval` / `crdb_internal.*` / `cron.*`, and the
+built-ins that **run SQL from a string** (`query_to_xml*`, `ts_stat`,
+`ts_rewrite`, tablefunc `crosstab*` / `connectby`, `pg_background_*`;
+`table_to_xml` / `cursor_to_xml` take a table or an open cursor, not SQL).
+**PostgreSQL `U&"\0070g_read_file"` (and `UESCAPE '!'`) is
+`pg_read_file`**: the scan decodes `U&` names and fails closed on one that does
+not decode;
+SQL Server `OPENQUERY` / `OPENROWSET` / `OPENDATASOURCE` (a call even after
+INTO: `INSERT INTO OPENQUERY(lnk, '…')` writes on the linked server) / `xp_*` /
+`sp_OA*` / `dm_os_enumerate_filesystem`;
+Oracle and Db2 `UTL_*` / `DBMS_*` packages except the read-only ones
+(`DBMS_METADATA`, `DBMS_XPLAN`, `DBMS_LOB` …), `HTTPURITYPE` (and
+`HTTPURITYPE.CREATEURI`), Db2
+`ADMIN_CMD` and `SYSPROC.*` except the monitoring table functions; MySQL
+`LOAD_FILE` and the `sys_exec` UDFs; ClickHouse table functions `url` /
+`file` / `executable` / `s3` / `remote` / `mysql` / …; SQLite
+`load_extension` / `readfile` / `writefile`; DuckDB `read_*` / `glob` /
+`getenv` / `query()` / `query_table()` (SQL from a string) and replacement
+scans — a string or a file-like quoted name (`"x.csv"`, not `"my.table"`) after
+FROM / JOIN, after a comma in a FROM list, or after DESCRIBE / SUMMARIZE (it
+runs inside the Fox server). So do
+`COPY … PROGRAM` and `COPY … FROM / TO '<file>'` (only `STDIN` / `STDOUT` stay
+plain `dml`), `LOAD …` and Redshift `UNLOAD`. `implicitCommitReason` reads the
+categories **by syntax** (`categoriesBySyntax`): `SELECT LOAD_FILE(…)` needs
+schema power but commits nothing.
+
+A caller whose role may only read runs in a read-only session
+(`readOnlySessionSql`, packages/server sql-editor
+`read-only-session.service.ts`; editor runs and code cells), so a write inside
+a function body is refused by the database:
+
+- **PostgreSQL / CockroachDB / YugabyteDB**: `SET default_transaction_read_only
+  = on`, said again before every statement, `RESET` after the run. Not one
+  `BEGIN READ ONLY` around the run: a failed statement would abort the rest
+  and the page-wrap syntax probe. Said again because **`set_config(
+  'default_transaction_read_only', 'off', false)` works inside a READ ONLY
+  transaction** (verified live) and turns the next statement read-write.
+  **`pg_terminate_backend`, `pg_cancel_backend`, `set_config`, `dblink` still
+  run in a READ ONLY transaction** — the classifier is what stops them.
+- **MySQL / MariaDB**: `SET SESSION TRANSACTION READ ONLY`, then
+  `SET SESSION transaction_read_only = DEFAULT` (`tx_read_only` on MySQL <
+  5.7.20 and MariaDB < 11.1; both tried). Not `… READ WRITE`: that overrides a
+  server whose global `transaction_read_only` is ON. Writes fail with "Cannot
+  execute statement in a READ ONLY transaction"; temporary tables are still
+  allowed. `LOAD_FILE` and `INTO OUTFILE` are not
+  table writes and still run.
+- **Oracle**: one `SET TRANSACTION READ ONLY` transaction for the run, opened
+  through the adapter first (autocommit would end it at once), rolled back.
+  **A `PRAGMA AUTONOMOUS_TRANSACTION` function still writes and commits under
+  `SET TRANSACTION READ ONLY`.**
+- A pooled connection whose reset fails is **discarded** (pg `release(true)`,
+  mysql2 `destroy()`, Oracle `close({ drop: true })`), never pooled.
+- **PgBouncer in transaction pooling mode defeats the session setting**: the
+  `SET` and the statements after it may land on different server connections.
+- Side effects inside a **user-defined function** are caught by neither layer
+  beyond what the read-only session refuses (table writes).
+- **None**: SQL Server / Azure SQL / Db2 (no read-only transaction mode); TiDB
+  (`START TRANSACTION READ ONLY` is a no-op function, refused unless
+  `tidb_enable_noop_functions` is on); Redshift (not verified); SQLite (a
+  `PRAGMA query_only` toggle on the shared handle races between requests);
+  DuckDB (`enable_external_access` cannot be turned back on for the shared
+  instance); ClickHouse (`readonly` is a per-query setting the adapter does
+  not pass); Redis, MongoDB.
+
 ## Per-dialect notes
 
 ### MySQL / MariaDB (`mysql.sql-dialect.ts`, shared)

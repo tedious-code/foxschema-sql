@@ -23,6 +23,7 @@
 import { isTrivia, sqlTokens, type SqlTokenOptions } from './sql-tokens.js';
 import { canonicalForms, canonicalSql, rememberRead, sqlReadingsFor } from './sql-readings.js';
 import { readsAsTsqlBatch, tsqlBatchStatements } from './tsql-batch.js';
+import { sideEffectCall } from './side-effects.js';
 
 export type StatementKind = 'sql' | 'js' | 'ts' | 'node' | 'nodets';
 
@@ -1057,6 +1058,20 @@ const GRANT_KEYWORDS = new Set(['grant', 'revoke', 'deny']);
  * the statements once the readings disagree.
  */
 export function sqlStatementCategories(text: string, dialect?: string): SqlStatementCategory[] {
+  const out = categoriesBySyntax(text, dialect);
+  // A statement that acts outside its rows — a side-effect function in a
+  // read, COPY … PROGRAM, LOAD DATA INFILE — needs `ddl` on top of its verb's
+  // category: what CALL / EXEC / DO, which run the same code by name, need.
+  if (!out.includes('ddl') && actsOutsideItsRows(text, dialect)) out.push('ddl');
+  return out;
+}
+
+/**
+ * {@link sqlStatementCategories} by the statements' syntax alone, without the
+ * `ddl` a side effect adds. For `implicit-commit.ts`: `SELECT LOAD_FILE(…)`
+ * and `LOAD DATA INFILE` need schema power, but commit nothing on MySQL.
+ */
+export function categoriesBySyntax(text: string, dialect?: string): SqlStatementCategory[] {
   const out: SqlStatementCategory[] = [];
   // Readings mostly differ in a few statements; classify each text once.
   const known = new Map<string, SqlStatementCategory>();
@@ -1074,6 +1089,43 @@ export function sqlStatementCategories(text: string, dialect?: string): SqlState
     else for (const category of categories) if (!out.includes(category)) out.push(category);
   }
   return out;
+}
+
+/**
+ * True when `text` reaches past the rows it reads or writes: it calls a
+ * function that kills sessions, reads or writes server files, runs a program
+ * or reaches another server (`side-effects.ts`), or it bulk-loads or exports
+ * through a server file or a program rather than the client connection.
+ */
+function actsOutsideItsRows(text: string, dialect?: string): boolean {
+  if (sideEffectCall(text, dialect) !== null) return true;
+  return statementsAsSent(text, dialect).some((statements) => statements.some(movesFilesOrPrograms));
+}
+
+/**
+ * `COPY … PROGRAM`, `COPY … FROM / TO '<file>'` (PostgreSQL, DuckDB; Redshift's
+ * COPY / UNLOAD from and to S3 or over SSH), `LOAD DATA [LOCAL] INFILE` /
+ * `LOAD XML` (MySQL family; DuckDB's LOAD loads an extension). Only COPY
+ * through the client connection — `FROM STDIN`, `TO STDOUT` — is a plain row
+ * change. Reads canonical text: strings are `'s'`, comments gone.
+ */
+function movesFilesOrPrograms(statement: string): boolean {
+  const kw = firstKeyword(statement);
+  if (kw === 'load' || kw === 'unload') return true;
+  if (kw !== 'copy') return false;
+  const words: { v: string; depth: number }[] = [];
+  let depth = 0;
+  for (const t of sqlTokens(statement, SPLITTER_TOKENS)) {
+    if (isTrivia(t)) continue;
+    if (t.upper === '(') depth++;
+    else if (t.upper === ')') depth--;
+    else words.push({ v: t.kind === 'word' ? t.upper : t.kind, depth });
+  }
+  if (words.some((w) => w.depth === 0 && w.v === 'PROGRAM')) return true;
+  const at = words.findIndex((w, i) => i > 0 && w.depth === 0 && (w.v === 'FROM' || w.v === 'TO'));
+  if (at < 0) return true; // cannot tell where it reads or writes: fail closed
+  const source = words[at + 1]?.v;
+  return source !== 'STDIN' && source !== 'STDOUT';
 }
 
 /**
