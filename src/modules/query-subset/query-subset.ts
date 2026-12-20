@@ -14,7 +14,7 @@
  * Data migrate only ever produces three shapes, each with equality predicates
  * on key columns (see rowDml.ts):
  *
- *   INSERT INTO t (a, b) VALUES (?, ?)
+ *   INSERT INTO t (a, b) VALUES (?, ?)  (or several rows: VALUES (…), (…))
  *   UPDATE t SET a = ? WHERE k = ? AND k2 = ?
  *   DELETE FROM t WHERE k = ? AND k2 = ?
  *
@@ -59,7 +59,15 @@ export type SubsetIntent =
       /** Rows to skip before the first one returned. */
       offset?: number;
     }
-  | { kind: 'insert'; table: string; assignments: SubsetColumnEq[] }
+  | {
+      kind: 'insert';
+      table: string;
+      /**
+       * One entry per `VALUES (…)` row, each with every column in order.
+       * `INSERT … VALUES (1, 2), (3, 4)` has two. Never empty.
+       */
+      rows: SubsetColumnEq[][];
+    }
   | { kind: 'update'; table: string; set: SubsetColumnEq[]; where: SubsetColumnEq[] }
   | { kind: 'delete'; table: string; where: SubsetColumnEq[] };
 
@@ -217,7 +225,7 @@ function intentColumns(intent: SubsetIntent): string[] {
     case 'select':
       return [...(intent.columns === '*' ? [] : intent.columns), ...intent.where.map((w) => w.column)];
     case 'insert':
-      return intent.assignments.map((a) => a.column);
+      return intent.rows.flatMap((row) => row.map((a) => a.column));
     case 'update':
       return [...intent.set.map((s) => s.column), ...intent.where.map((w) => w.column)];
     case 'delete':
@@ -420,21 +428,38 @@ function parseStatement(sql: string): SubsetParse {
     };
   }
 
-  const insert = /^INSERT\s+INTO\s+(\S+)\s*\(([\s\S]+?)\)\s*VALUES\s*\(([\s\S]+?)\)$/i.exec(text);
+  const insert = /^INSERT\s+INTO\s+(\S+)\s*\(([\s\S]+?)\)\s*VALUES\s*([\s\S]+)$/i.exec(text);
   if (insert) {
-    const [, table, colText, valText] = insert;
+    const [, table, colText, valuesText] = insert;
     const cols = splitTop(colText!, COMMA)?.map(unquote);
-    const vals = splitTop(valText!, COMMA);
-    if (!cols || !vals || cols.length !== vals.length) {
-      return { ok: false, error: 'INSERT column and value counts differ.' };
+    if (!cols) return { ok: false, error: 'Could not read the INSERT column list.' };
+    // `VALUES (…), (…)`: every top-level part must be one parenthesised row.
+    // Matching a single `( … )` used to read `1, 2), (3, 4` as one row and
+    // refuse it as "column and value counts differ".
+    const rowTexts = splitTop(valuesText!.trim(), COMMA)?.map((r) => innerOfParens(r.trim()));
+    if (!rowTexts || rowTexts.some((r) => r === null)) {
+      return { ok: false, error: 'INSERT needs VALUES as one or more `(…)` rows separated by commas.' };
     }
-    const assignments: SubsetColumnEq[] = [];
-    for (let i = 0; i < cols.length; i++) {
-      const value = parseValue(vals[i]!, nextParamIndex);
-      if (!value) return { ok: false, error: `Unsupported value in INSERT: ${vals[i]!.trim()}` };
-      assignments.push({ column: cols[i]!, value });
+    const rows: SubsetColumnEq[][] = [];
+    for (const [r, rowText] of rowTexts.entries()) {
+      const vals = splitTop(rowText!, COMMA);
+      if (!vals || vals.length !== cols.length) {
+        const count = vals?.length ?? 0;
+        const which = rowTexts.length > 1 ? `row ${r + 1}` : 'the row';
+        return {
+          ok: false,
+          error: `INSERT ${which} has ${count} value${count === 1 ? '' : 's'} for ${cols.length} columns.`,
+        };
+      }
+      const assignments: SubsetColumnEq[] = [];
+      for (let i = 0; i < cols.length; i++) {
+        const value = parseValue(vals[i]!, nextParamIndex);
+        if (!value) return { ok: false, error: `Unsupported value in INSERT: ${vals[i]!.trim()}` };
+        assignments.push({ column: cols[i]!, value });
+      }
+      rows.push(assignments);
     }
-    return { ok: true, intent: { kind: 'insert', table: tableName(table!), assignments } };
+    return { ok: true, intent: { kind: 'insert', table: tableName(table!), rows } };
   }
 
   const update = /^UPDATE\s+(\S+)\s+SET\s+([\s\S]+?)\s+WHERE\s+([\s\S]+)$/i.exec(text);

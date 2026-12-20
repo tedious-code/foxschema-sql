@@ -42,7 +42,10 @@ export const mongoDbSettings: ProviderConnectionSettings = {
     if (option.ssl?.enabled) params.push('tls=true');
     // Only when authenticating: on an unauthenticated server authSource is
     // meaningless, and adding it invites a confusing failure.
-    if (username) params.push('authSource=admin');
+    // The saved auth source (the database holding the user), else admin.
+    const savedSource = (option as { authSource?: unknown }).authSource;
+    const authSource = typeof savedSource === 'string' && savedSource.trim() ? savedSource.trim() : 'admin';
+    if (username) params.push(`authSource=${encodeURIComponent(authSource)}`);
 
     let url = `mongodb://${auth}${host}:${port}/${database}`;
     if (params.length > 0) url += `?${params.join('&')}`;

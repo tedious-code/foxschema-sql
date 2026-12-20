@@ -1253,7 +1253,7 @@ export class SqlGeneratorModule {
         statements.push(
           this.addForeignKeySql(
             tableName,
-            this.bareName(fk.name),
+            this.bareName(this.nativeFkName(obj, fk.name, 'source')),
             info.columns,
             this.qualify(info.referencedTable, mapping),
             info.referencedColumns
@@ -1308,11 +1308,18 @@ export class SqlGeneratorModule {
       }
     } else if (obj.objectType === 'SEQUENCE' && obj.sourceTable) {
       const s = obj.sourceTable.sequence ?? {};
-      let alter = `ALTER SEQUENCE ${tableName}`;
+      // Only the clauses that changed. Restating the rest is not harmless:
+      // MariaDB discards its cached block on any ALTER SEQUENCE (the next value
+      // jumps to the end of it), so an ALTER that changes nothing must not be
+      // emitted at all. With no target sequence to compare against, every known
+      // attribute is stated, as before.
+      const t = obj.targetTable?.sequence;
+      const differs = (a: unknown, b: unknown) => !t || String(a ?? '').toUpperCase() !== String(b ?? '').toUpperCase();
+      let clauses = '';
       // Only Postgres can change a sequence's data type via ALTER SEQUENCE ... AS.
       // SQL Server rejects it outright ("Argument 'AS' cannot be used"), and
       // Oracle/DB2/MariaDB have no such clause either — gate behind the flag.
-      if (s.dataType && dialect.alterSequenceAsType) alter += ` AS ${s.dataType}`;
+      if (s.dataType && dialect.alterSequenceAsType && differs(s.dataType, t?.dataType)) clauses += ` AS ${s.dataType}`;
       // A START difference changes the *declared* start only. It used to emit
       // RESTART WITH, which also moves the live sequence back — a sequence
       // that had handed out 5000 went back to 1 and the next INSERT hit a
@@ -1322,26 +1329,31 @@ export class SqlGeneratorModule {
       // value. SQL Server, Db2 and Oracle have no such clause (only RESTART,
       // or ORA-02283), so they answer '' through the hook and get a review
       // note instead: resetting a live sequence is the user's call.
-      const targetStart = obj.targetTable?.sequence?.start;
-      if (s.start !== undefined && String(s.start) !== String(targetStart ?? '')) {
+      //
+      // An unknown start is not a difference: Oracle's catalog has none
+      // (ALL_SEQUENCES), so its provider reports no start, on either side.
+      const targetStart = t?.start;
+      if (s.start !== undefined && targetStart !== undefined && String(s.start) !== String(targetStart)) {
         const clause = dialect.alterSequenceRestart?.(s.start) ?? ` START WITH ${s.start}`;
         if (clause) {
-          alter += clause;
+          clauses += clause;
         } else {
           statements.push(oneLineComment(
-            `-- review: ${tableName}: the source sequence declares START WITH ${s.start} (target: ${targetStart ?? 'unknown'}); ` +
+            `-- review: ${tableName}: the source sequence declares START WITH ${s.start} (target: ${targetStart}); ` +
               `this engine can only change it by resetting the live sequence, so that is left to you`
           ));
         }
       }
-      if (s.increment !== undefined) alter += ` INCREMENT BY ${s.increment}`;
-      if (s.minValue !== undefined) alter += ` MINVALUE ${s.minValue}`;
-      if (s.maxValue !== undefined) alter += ` MAXVALUE ${s.maxValue}`;
+      if (s.increment !== undefined && differs(s.increment, t?.increment)) clauses += ` INCREMENT BY ${s.increment}`;
+      if (s.minValue !== undefined && differs(s.minValue, t?.minValue)) clauses += ` MINVALUE ${s.minValue}`;
+      if (s.maxValue !== undefined && differs(s.maxValue, t?.maxValue)) clauses += ` MAXVALUE ${s.maxValue}`;
       const noAlter = dialect?.unspacedSequenceNoKeywords ? 'NO' : 'NO ';
-      alter += s.cycle ? ` CYCLE` : ` ${noAlter}CYCLE`;
-      if (s.cache !== undefined) alter += s.cache > 0 ? ` CACHE ${s.cache}` : ` ${noAlter}CACHE`;
-      const alterSql = alter + `;`;
-      statements.push(dialect.wrapAlterSequence?.(tableName, alterSql) ?? alterSql);
+      if (differs(!!s.cycle, !!t?.cycle)) clauses += s.cycle ? ` CYCLE` : ` ${noAlter}CYCLE`;
+      if (s.cache !== undefined && differs(s.cache, t?.cache)) clauses += s.cache > 0 ? ` CACHE ${s.cache}` : ` ${noAlter}CACHE`;
+      if (clauses) {
+        const alterSql = `ALTER SEQUENCE ${tableName}${clauses};`;
+        statements.push(dialect.wrapAlterSequence?.(tableName, alterSql) ?? alterSql);
+      }
     } else if (obj.objectType === 'TYPE' && obj.sourceTable) {
       // The kind being dropped is the one in the target; it may differ from the new one.
       statements.push(dialect.dropTypeStatement?.(tableName, obj.targetTable ?? obj.sourceTable, false) ?? `DROP TYPE ${tableName};`);
@@ -1407,10 +1419,16 @@ export class SqlGeneratorModule {
     return statements;
   }
 
-  /** A foreign key's name as the catalog spells it — `fkName` is compare's uppercased key. */
-  private nativeFkName(table: TableDiff, fkName: string): string {
+  /**
+   * A foreign key's name as the catalog spells it — `fkName` is compare's
+   * uppercased key. `side` is the catalog the statement acts on: the target
+   * for a DROP, the source for an ADD (emitting the key there turned
+   * `fk_ol_orders` into FK_OL_ORDERS on SQL Server and Db2).
+   */
+  private nativeFkName(table: TableDiff, fkName: string, side: 'source' | 'target' = 'target'): string {
     const key = fkName.toUpperCase();
-    return table.targetTable?.foreignKeys?.find((f) => f.name?.toUpperCase() === key)?.name ?? fkName;
+    const fks = side === 'source' ? table.sourceTable?.foreignKeys : table.targetTable?.foreignKeys;
+    return fks?.find((f) => f.name?.toUpperCase() === key)?.name ?? fkName;
   }
 
   /**

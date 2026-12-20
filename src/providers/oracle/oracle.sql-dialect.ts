@@ -98,6 +98,16 @@ function oracleDrop(keyword: string, name: string, sqlcode: number, version?: st
   return `BEGIN\n  EXECUTE IMMEDIATE 'DROP ${keyword} ${safe}';\nEXCEPTION\n  WHEN OTHERS THEN IF SQLCODE != ${sqlcode} THEN RAISE; END IF;\nEND;`;
 }
 
+/**
+ * The options of a CREATE / ALTER SEQUENCE made valid for Oracle, given the
+ * text after the sequence name. Oracle has no `AS <type>` clause (a PostgreSQL
+ * or SQL Server source carries one), and CACHE must be at least 2 (ORA-04010 —
+ * PostgreSQL's default is CACHE 1), so a cache of 1 is NOCACHE: the same thing.
+ */
+function oracleSequenceOptions(opts: string): string {
+  return opts.replace(/^ AS \S+/, '').replace(/ CACHE 1(?=[ ;])/, ' NOCACHE');
+}
+
 export const oracleSqlDialect: SqlDialect = {
   identityClause(c: ColumnSpec): string {
     return c.identity ? ` GENERATED ${c.identityGeneration ?? 'ALWAYS'} AS IDENTITY` : '';
@@ -114,6 +124,28 @@ export const oracleSqlDialect: SqlDialect = {
   // generator emit a review note instead of either.
   alterSequenceRestart(): string {
     return '';
+  },
+
+  // START WITH is kept when the source reported one (a PostgreSQL START WITH
+  // 100000 must not restart at 1 and collide with migrated ids). An Oracle
+  // source reports none (ALL_SEQUENCES has no start column), so there is no
+  // clause and Oracle applies its own default: MINVALUE ascending, MAXVALUE
+  // descending.
+  //
+  // No `IF NOT EXISTS`: only 23ai accepts it on CREATE (19c / 21c: ORA-00922),
+  // and this hook gets no server version. The same PL/SQL block as `oracleDrop`
+  // instead, ignoring ORA-00955 (name already used), so an existing sequence is
+  // left alone on every version.
+  wrapCreateSequence(qualifiedName: string, createSql: string): string {
+    const head = `CREATE SEQUENCE ${qualifiedName}`;
+    if (!createSql.startsWith(head)) return createSql;
+    const create = head + oracleSequenceOptions(createSql.slice(head.length)).replace(/;\s*$/, '');
+    return `BEGIN\n  EXECUTE IMMEDIATE '${create.replace(/'/g, "''")}';\nEXCEPTION\n  WHEN OTHERS THEN IF SQLCODE != -955 THEN RAISE; END IF;\nEND;`;
+  },
+
+  wrapAlterSequence(qualifiedName: string, alterSql: string): string {
+    const head = `ALTER SEQUENCE ${qualifiedName}`;
+    return alterSql.startsWith(head) ? head + oracleSequenceOptions(alterSql.slice(head.length)) : alterSql;
   },
 
   createTypeStatement(schema: TableSchema): string | null {

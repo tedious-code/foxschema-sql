@@ -1116,10 +1116,12 @@ describe('SqlGeneratorModule.generateMigrationPlan', () => {
     const ss = gen.generateMigrationPlan([seqDiff('1000')], 'sqlserver', { targetSchema: 'demo_b' }).flatMap((s) => s.statements);
     expect(ss.some((s) => /RESTART/i.test(s))).toBe(false);
     expect(ss.some((s) => /^-- review: .*START WITH 1000/.test(s))).toBe(true);
-    // Oracle cannot change START either → no RESTART clause
+    // Oracle cannot change START either → no RESTART clause, and with nothing
+    // else changed no ALTER at all (ALTER SEQUENCE is diff-minimal)
     const ora = gen.generateMigrationPlan([seqDiff('1000')], 'oracle', { targetSchema: 'DEMO_B' }).flatMap((s) => s.statements);
-    expect(ora.some((s) => /ALTER SEQUENCE/.test(s))).toBe(true);
+    expect(ora.some((s) => /ALTER SEQUENCE/.test(s))).toBe(false);
     expect(ora.some((s) => /RESTART/i.test(s))).toBe(false);
+    expect(ora.some((s) => /^-- review: .*START WITH 1000/.test(s))).toBe(true);
   });
 
   it('renders a MODIFIED MariaDB sequence ALTER with single-token NOCYCLE/NOCACHE (MariaDB rejects "NO CYCLE"/"NO CACHE")', () => {

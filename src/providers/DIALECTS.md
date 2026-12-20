@@ -73,6 +73,20 @@ Each dialect lives in `providers/<name>/<name>.sql-dialect.ts`.
   `RESTART WITH` used to be emitted whenever a start was known, so even an
   INCREMENT change reset the sequence. (The hook keeps its old name,
   `alterSequenceRestart`; its docstring describes the START WITH meaning.)
+- **ALTER SEQUENCE is diff-minimal** (2026-12-20): each clause (`AS`, `START
+  WITH`, `INCREMENT BY`, `MINVALUE`, `MAXVALUE`, `CYCLE`, `CACHE`) is emitted only
+  when it differs from the target's sequence, and a sequence with nothing to
+  change gets no ALTER at all (it used to restate every known attribute, and
+  `NO CYCLE` always). It matters most on MariaDB, where any ALTER SEQUENCE drops
+  the cached block (see the MariaDB note). An unknown start on either side
+  (Oracle) is not a difference — in compare too, and so is an unknown data type
+  (Oracle sequences have none), so an Oracle↔PostgreSQL pair with equal
+  settings compares UNCHANGED; known data types compare case-insensitively. With no target sequence known
+  every attribute is still stated.
+- **Foreign-key names in a diff**: `ForeignKeyDiff.name` is the uppercased
+  compare key too. An ADD on an existing table takes the name from the source
+  table's own FK (`nativeFkName(…, 'source')`); emitting the key turned
+  `fk_ol_orders` into FK_OL_ORDERS on SQL Server and Db2 (2026-12-20).
 - **Column names in a diff**: `ColumnDiff.name` is the uppercased match key, exactly
   like `tableName`. Use `source?.name ?? target?.name` for DDL, or you rename the
   user's `new col` to `NEW COL`.
@@ -334,6 +348,13 @@ a function body is refused by the database:
 ## Per-dialect notes
 
 ### MySQL / MariaDB (`mysql.sql-dialect.ts`, shared)
+- **Server defaults** (Server Config): MySQL reads them from
+  `performance_schema.variables_info` (`VARIABLE_SOURCE = 'COMPILED'`), MariaDB
+  from `information_schema.SYSTEM_VARIABLES` (`DEFAULT_VALUE`,
+  `GLOBAL_VALUE_ORIGIN`), TiDB from `information_schema.variables_info`
+  `DEFAULT_VALUE` (`''` means unknown).
+- **TiDB status:** `information_schema.global_status` is empty — pool counts
+  come from `PROCESSLIST`, uptime only from `SHOW STATUS`.
 - Case-sensitive table names on Linux — see casing invariant above.
 - `VIEW_DEFINITION` is fully qualified with the database the view was created in,
   in backticks (`` `demo_a`.`customers` ``). The generator's remap has to catch the
@@ -361,7 +382,9 @@ a function body is refused by the database:
 - **MariaDB sequences**: any `ALTER SEQUENCE` discards the cached block, so the
   next value jumps to the end of it (1001 with the default cache of 1000). That
   is not a reset — the value never goes back — but a `NOCACHE` sequence is the
-  only one whose next value stays exactly where it was.
+  only one whose next value stays exactly where it was. Accepted, not worked
+  around: the generator only keeps the ALTER from being emitted when nothing
+  changed (ALTER SEQUENCE is diff-minimal); a real change still jumps.
 - `dropIndexStatement` ⇒ `DROP INDEX name ON table`.
 - `dropTriggerStatement` ⇒ `DROP TRIGGER IF EXISTS name` (no `ON table`).
 - `createTriggerStatement` ⇒ wrap body-only `ACTION_STATEMENT`.
@@ -412,6 +435,15 @@ a function body is refused by the database:
 - `dropTriggerStatement` ⇒ `DROP TRIGGER IF EXISTS schema.name`.
 - Default fallback `DROP CONSTRAINT IF EXISTS` is valid on SQL Server 2016+.
 - Provider: `normalizeSSDefault()` strips wrapping parens (`('active')`, `((0))`).
+- **No session schema** (SQL Server and Azure SQL): `setCurrentSchema` is a
+  no-op. Fox-generated table SELECTs (compare, Peek) qualify the table with the
+  connection schema (`qualifiedTableParts`); freeform editor SQL gets a
+  non-blocking hint to qualify names, never a rewrite. ClickHouse's
+  `setCurrentSchema` is a no-op too — its schema is the connection's database.
+- **`OBJECT_ID()` of an unknown name is NULL**, and
+  `sys.dm_db_index_physical_stats` reads a NULL object_id as *every* object —
+  an index-fragmentation probe for a missing table returned all indexes. Pin
+  the object_id (refuse when it is NULL).
 
 ### Oracle (`oracle.sql-dialect.ts`)
 - `modifyColumnStatements` = `MODIFY`, restate nullability.
@@ -422,10 +454,21 @@ a function body is refused by the database:
   qualifier so cross-dialect keeps the length. Identity generation comes from
   `ALL_TAB_IDENTITY_COLS.GENERATION_TYPE` (+ `DEFAULT_ON_NULL` ⇒
   `BY DEFAULT ON NULL`); it was hard-coded ALWAYS.
-- Sequences: `ALL_SEQUENCES` has no start column, and the provider reports
-  `MIN_VALUE` as the start, so a `START WITH 100 MINVALUE 1` sequence is created
-  on the target starting at 1. Only `LAST_NUMBER` (the cached high-water mark,
-  which moves with use) is available — an open decision, not fixed.
+- Sequences: `ALL_SEQUENCES` has no start column (only `LAST_NUMBER`, the
+  cached high-water mark, which moves with use). The provider reports **no
+  start** — it used to copy `MIN_VALUE`, which is wrong for a descending
+  sequence (it starts at `MAX_VALUE`) and showed a false START diff against
+  every other engine. Compare ignores a start unknown on either side. CREATE
+  SEQUENCE keeps a START WITH the source reported (a PostgreSQL START WITH 100000
+  must not restart at 1 and collide with migrated ids); an Oracle source has
+  none, so Oracle applies its own default (MINVALUE ascending, MAXVALUE
+  descending). `wrapCreateSequence` (and `wrapAlterSequence`) drop a source's
+  `AS <type>` (Oracle has none) and write `CACHE 1` as `NOCACHE`
+  (ORA-04010: CACHE must be at least 2; PostgreSQL's default is 1).
+- **CREATE … IF NOT EXISTS is 23ai only** (19c / 21c: ORA-00922). The sequence
+  hook gets no server version, so CREATE SEQUENCE is wrapped like `oracleDrop`'s
+  pre-23 path: `BEGIN EXECUTE IMMEDIATE '…'; EXCEPTION WHEN OTHERS THEN IF
+  SQLCODE != -955 THEN RAISE; END IF; END;` (an existing sequence is kept).
 - `dropIndexStatement` / `dropTriggerStatement` schema-prefixed, **no** `IF EXISTS`,
   **no** `ON table`.
 - `createTriggerStatement` — reconstruct from body-only `TRIGGER_BODY`, parsing
@@ -441,6 +484,9 @@ a function body is refused by the database:
   same with `preDropTableStatements`).
 
 ### DB2 (`db2.sql-dialect.ts`) — primary target
+- **Index statistics before RUNSTATS:** `SYSCAT.INDEXES.NLEAF` and
+  `NUM_EMPTY_LEAFS` are `-1` until RUNSTATS has run — treat the index as not
+  analysed, never as 100% (or 0%) fragmented.
 - **Reorg-pending**: `DROP COLUMN` (and some type changes) leave the table in a state
   where `SELECT` still works but every INSERT/UPDATE/DELETE — and every index/key
   rebuild — fails with **SQL0668N reason code 7** until `REORG` runs. Because reads
@@ -551,6 +597,28 @@ a function body is refused by the database:
 - **TiDB** (`tiDb/`) is MySQL compatible: `.sql-dialect.ts` **re-exports `mysqlSqlDialect`**,
   provider **subclasses `MysqlProvider`**, aliases the **`mysql2` adapter**.
 - Only settings differ (label + default port: Cockroach 26257, Yugabyte 5433, TiDB 4000).
+  Exceptions in `CockroachDbProvider` (2026-12-20):
+  - **Stored definitions name the database.** CockroachDB keeps a view as
+    `SELECT … FROM foxdb.demo_a.products`; the generator re-pointed the schema
+    but kept `foxdb.`, so the view read the source database (or failed: cross-
+    database view references are refused). `loadSchema` strips
+    `<current database>.` from three-part names in view, materialized-view and
+    routine definitions (string literals skipped). Checked live: the views
+    create on another database and reference it.
+  - **System schemas.** `crdb_internal` (not `pg_`-prefixed) came through the
+    PostgreSQL schema filter; `listSchemas` hides `crdb_internal`,
+    `pg_extension`, `information_schema` and `pg_catalog`.
+  - **Sessions and server views.** `pg_stat_activity` is always empty;
+    sessions come from `crdb_internal.cluster_sessions` (`session_end IS
+    NULL`). `crdb_internal.cluster_settings` and `kv_node_status` are
+    restricted to admin users.
+  - **Access grid.** CockroachDB shares PostgreSQL's GRANT syntax
+    (`accessFamily` stays `postgres` for the emitters) but not its per-object
+    privileges, so `object-grid.ts` looks it up as `cockroachdb` (checked on
+    v26.4): tables take SELECT/INSERT/UPDATE/DELETE/REFERENCES/TRIGGER/DROP;
+    views SELECT/REFERENCES/DROP (views are read-only — INSERT into one is
+    42809); routines EXECUTE only. ALTER and INDEX are not privileges (schema
+    changes need CREATE on the table).
 - **TiDB `information_schema.STATISTICS.NON_UNIQUE` is a VARCHAR**: mysql2 returns
   `"0"` / `"1"` where MySQL returns `0` / `1`. The shared MySQL provider compares
   it as a number; `=== 0` read every TiDB UNIQUE index as plain, so the
@@ -573,6 +641,16 @@ a function body is refused by the database:
   the header so `definition` is just the body (else the generator double-CREATEs).
 - No `GENERATED … AS IDENTITY` (uses sequences), so `identityClause` returns ''.
   Types render UPPERCASE DuckDB names; binary is BLOB (not bytea).
+
+### Redis / MongoDB (SQL subset, `parseSqlSubset`)
+- **Multi-row INSERT is supported.** MongoDB runs it as one ordered
+  `insertMany`; Redis resolves every row before the first `HSET`, so a bad row
+  writes nothing.
+- **MongoDB dotted columns are nested paths** in every clause (`WHERE`,
+  `ORDER BY`, `SET`, projection). INSERT builds nested documents from them and
+  refuses overlapping paths (`a` and `a.b` in one row); a SELECT returns a
+  named dotted column under that dotted name.
+- **MongoDB connection string**: `authSource` is the saved value, else `admin`.
 
 ## Adding a dialect — checklist
 
