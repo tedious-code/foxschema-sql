@@ -414,7 +414,10 @@ describe('All-14-dialect ALTER, non-destructive, sequence, type, and identifier 
       });
       const safeStatements = safePlan
         .flatMap((s) => s.statements)
-        .filter((s) => !s.trim().startsWith('--') && !s.includes('$fs_pre$') && !s.includes('$fs_post$'));
+        .filter((s) => !s.trim().startsWith('--') && !s.includes('$fs_pre$') && !s.includes('$fs_post$'))
+        // SQL Server lifts a default constraint off around ALTER COLUMN and
+        // restores the same one (error 5074 otherwise) — a rebind, not a drop.
+        .filter((s) => !/ADD CONSTRAINT \[' \+ @df_\w+ \+ '\] DEFAULT ' \+ @dd_\w+/.test(s));
       for (const stmt of safeStatements) {
         expect(stmt, `${dialect} emitted destructive DROP in nonDestructive mode: ${stmt}`).not.toMatch(
           /\bDROP\s+(?:TABLE|COLUMN|INDEX|CONSTRAINT|FOREIGN\s+KEY|VIEW|FUNCTION|PROCEDURE|TRIGGER|SEQUENCE|TYPE|DOMAIN|ROLE)\b/i,

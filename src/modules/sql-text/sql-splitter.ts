@@ -20,7 +20,7 @@
  * lex it (`sql-readings.ts`), and a statement needs whatever any of those
  * readings says it needs. Without a dialect they assume every reading.
  */
-import { isTrivia, sqlTokens, type SqlTokenOptions } from './sql-tokens.js';
+import { isTrivia, sqlTokens, type SqlToken, type SqlTokenOptions } from './sql-tokens.js';
 import { canonicalForms, canonicalSql, rememberRead, sqlReadingsFor } from './sql-readings.js';
 import { readsAsTsqlBatch, tsqlBatchStatements } from './tsql-batch.js';
 import { sideEffectCall } from './side-effects.js';
@@ -99,6 +99,19 @@ const WRITE_KEYWORDS = new Set([
   // Bulk load / export verbs: LOAD DATA INFILE inserts rows, UNLOAD writes to
   // external storage. Neither starts with a verb the list above covers.
   'load', 'unload',
+  // CockroachDB's insert-or-overwrite.
+  'upsert',
+  // Other people's sessions and jobs: KILL (MySQL family, SQL Server,
+  // ClickHouse), CANCEL / PAUSE / RESUME (CockroachDB) — what a SELECT of
+  // pg_terminate_backend does on PostgreSQL. SQL Server's DENY is a grant.
+  'kill', 'cancel', 'pause', 'resume', 'deny',
+  // Ownership, server state and whole databases: REASSIGN OWNED (PostgreSQL),
+  // FLUSH / PURGE / INSTALL / UNINSTALL / SHUTDOWN (MySQL family, SQL Server),
+  // SYSTEM (ClickHouse), BACKUP / RESTORE (SQL Server, CockroachDB,
+  // ClickHouse), FLASHBACK (Oracle), ATTACH / DETACH (SQLite, DuckDB,
+  // ClickHouse — ATTACH creates a database file).
+  'reassign', 'flush', 'purge', 'install', 'uninstall', 'shutdown', 'system',
+  'backup', 'restore', 'flashback', 'attach', 'detach',
 ]);
 
 // eslint-disable-next-line security/detect-unsafe-regex -- false positive: anchored at ^; optional bounded identifier
@@ -364,7 +377,7 @@ const TRANSACTION_BEGIN = new Set([
 type RoutineBlock = 'begin' | 'case' | 'try' | 'catch';
 
 /** Split a SQL-only buffer into `;`-terminated statements (no code fences). */
-function splitSqlOnly(sql: string): SplitStatement[] {
+function splitSqlOnly(sql: string, dialects: readonly string[] = []): SplitStatement[] {
   const out: SplitStatement[] = [];
   const len = sql.length;
 
@@ -546,8 +559,11 @@ function splitSqlOnly(sql: string): SplitStatement[] {
   };
 
   for (const token of sqlTokens(sql, SPLIT_TOKENS)) {
-    if (!isTrivia(token)) markCode(token.start);
-    if (token.kind === 'punct' && token.upper === ';') {
+    const separator = token.kind === 'punct' && token.upper === ';';
+    // A `;` alone is not a statement: `SELECT 1;;` and a comment dropped before
+    // its `;` (`/*! x */;` on Oracle) would send an empty one, an error there.
+    if ((!isTrivia(token) && !separator) || runsExecutableComment(dialects, executableCommentTag(sql, token))) markCode(token.start);
+    if (separator) {
       // Routine bodies (CREATE PROCEDURE … BEGIN … END) contain many `;`
       // that must not become extra editor cells.
       if (inRoutineDdl && blockStack.length > 0) atProcStmtStart = true;
@@ -565,12 +581,45 @@ function splitSqlOnly(sql: string): SplitStatement[] {
   return out;
 }
 
+/**
+ * The letter before the `!` of an executable comment at `token` — '' for
+ * `/*!` (`/*!50000`), 'M' for `/*M!`, 'T' for `/*T!` — or null when it is not
+ * one.
+ */
+function executableCommentTag(sql: string, token: SqlToken): string | null {
+  if (token.kind !== 'comment') return null;
+  const m = /^\/\*([MT]?)!/.exec(sql.slice(token.start, token.start + 4));
+  return m ? m[1]! : null;
+}
+
+/** The engines that run executable comments, by the letter of their own (MySQL has none). */
+const EXECUTABLE_COMMENT_TAG: Readonly<Record<string, string>> = { mysql: '', mariadb: 'M', tidb: 'T' };
+
+/**
+ * Whether every one of `dialects` runs an executable comment tagged `tag`:
+ * `/*!` on MySQL, MariaDB and TiDB, `/*M!` on MariaDB, `/*T!` on TiDB. There
+ * the splitter keeps the comment as statement text rather than dropping it
+ * with the comments between statements: `/*!50000 DROP TABLE t *\/` on its own
+ * is a statement, and cutting it out left a version-conditional statement
+ * silently unrun — and never confirmed. Anywhere else, or with no dialect
+ * named, it is a comment and dropped as before: sent alone, a comment-only
+ * statement is an error on Oracle and others.
+ */
+function runsExecutableComment(dialects: readonly string[], tag: string | null): boolean {
+  if (tag === null || dialects.length === 0) return false;
+  return dialects.every((d) => {
+    const own = EXECUTABLE_COMMENT_TAG[d.trim().toLowerCase()];
+    return own !== undefined && (tag === '' || tag === own);
+  });
+}
+
 function remapSqlGap(
   gap: string,
   baseOffset: number,
-  baseLine: number
+  baseLine: number,
+  dialects: readonly string[]
 ): SplitStatement[] {
-  return splitSqlOnly(gap).map((s) => ({
+  return splitSqlOnly(gap, dialects).map((s) => ({
     ...s,
     kind: 'sql' as const,
     start: s.start + baseOffset,
@@ -580,17 +629,24 @@ function remapSqlGap(
   }));
 }
 
-/** Split a SQL buffer into `;`-terminated statements, skipping comment-only segments. */
-export function splitSqlStatements(sql: string): SplitStatement[] {
+/**
+ * Split a SQL buffer into `;`-terminated statements, skipping comment-only
+ * segments. `dialect`: the engine (or every engine) the statements will run
+ * on. Only where all of them run a MySQL-family executable comment
+ * (`/*!…*\/`, `/*M!…*\/`, `/*T!…*\/`) is it kept as statement text; unnamed,
+ * it is a comment like any other.
+ */
+export function splitSqlStatements(sql: string, dialect?: string | readonly string[]): SplitStatement[] {
+  const dialects = dialect === undefined ? [] : typeof dialect === 'string' ? [dialect] : dialect;
   const fences = findCodeFences(sql);
-  if (fences.length === 0) return splitSqlOnly(sql);
+  if (fences.length === 0) return splitSqlOnly(sql, dialects);
 
   const out: SplitStatement[] = [];
   let cursor = 0;
   for (const f of fences) {
     if (f.start > cursor) {
       const gap = sql.slice(cursor, f.start);
-      out.push(...remapSqlGap(gap, cursor, lineAtOffset(sql, cursor)));
+      out.push(...remapSqlGap(gap, cursor, lineAtOffset(sql, cursor), dialects));
     }
     // Trim trailing whitespace from fence end for display, keep closed flag.
     let realEnd = f.end;
@@ -607,7 +663,7 @@ export function splitSqlStatements(sql: string): SplitStatement[] {
     cursor = f.end;
   }
   if (cursor < sql.length) {
-    out.push(...remapSqlGap(sql.slice(cursor), cursor, lineAtOffset(sql, cursor)));
+    out.push(...remapSqlGap(sql.slice(cursor), cursor, lineAtOffset(sql, cursor), dialects));
   }
   return out;
 }
@@ -727,8 +783,9 @@ export function sqlStatementCount(text: string, dialect?: string): number {
 const SPLITTER_TOKENS: SqlTokenOptions = { hashComments: true, stringPrefixes: false, executableComments: true };
 
 /**
- * How `splitSqlOnly` reads SQL. Not `executableComments`: a statement that is
- * only a `/*!` comment stays dropped, never sent. Backslash escapes in quotes
+ * How `splitSqlOnly` reads SQL. Not `executableComments`: an executable
+ * comment is one comment token, so a `;` inside it does not split; where the
+ * dialect runs it, it is kept whole as statement text (`runsExecutableComment`). Backslash escapes in quotes
  * as MySQL reads them, since a `;` inside such a string must not split. Names
  * start at a letter or `_`, so `1END` is a number then `END`, and `1$$` a
  * number then a dollar-quoted body.
@@ -858,13 +915,35 @@ export function checkStatement(
  * executes the DELETE. Plain `EXPLAIN …` stays non-write (planning only), but
  * `EXPLAIN ANALYZE …` / `EXPLAIN (ANALYZE, …) …` execute the plan on Postgres
  * (and MySQL 8.0.18+), so those inherit the inner statement's write-ness.
+ * A read that calls a side-effect function (`side-effects.ts`) counts too.
  */
 export function isWriteStatement(text: string, dialect?: string): boolean {
   // Closed code fences carry no SQL of their own. An unclosed `-- @node` …
   // payload (or SQL after `-- @end`) is still SQL to the database — the fence
   // lines are ordinary `--` comments — so classify those parts as SQL.
   // A write under any reading of the dialect is a write.
+  if (writesBySyntax(text, dialect)) return true;
+  // So is a read that acts outside its rows — `SELECT pg_terminate_backend(…)`,
+  // `SELECT LOAD_FILE(…)`: the check the server gate prices as `ddl`, so Safe
+  // mode and the gate cannot disagree on which reads are not reads.
+  return actsOutsideItsRows(textOutsideCodeCells(text), dialect);
+}
+
+/** {@link isWriteStatement} by verb alone: a write under any reading of the dialect. */
+function writesBySyntax(text: string, dialect?: string): boolean {
   return someReading(text, dialect, (statements) => statements.some((s) => !s.cell && sqlTextIsWrite(s.text)));
+}
+
+/** `text` with its closed code cells blanked: they carry no SQL of their own. */
+function textOutsideCodeCells(text: string): string {
+  let out = '';
+  let cursor = 0;
+  for (const fence of findCodeFences(text)) {
+    if (!fence.closed) continue;
+    out += text.slice(cursor, fence.start) + '\n';
+    cursor = fence.end;
+  }
+  return out + text.slice(cursor);
 }
 
 /**
@@ -916,6 +995,11 @@ function sqlTextIsWrite(text: string): boolean {
   if (kw === 'pragma') return isPragmaAssignment(text);
   if (EXPLAIN_LEADS.has(kw)) {
     const inner = peelExplainAnalyze(text);
+    return inner !== null && sqlTextIsWrite(inner);
+  }
+  if (kw === 'set') {
+    // MariaDB `SET STATEMENT … FOR UPDATE …` is the UPDATE.
+    const inner = peelSetStatement(text);
     return inner !== null && sqlTextIsWrite(inner);
   }
   if (kw === 'begin') {
@@ -1029,7 +1113,7 @@ export type SqlStatementCategory = 'read' | 'dml' | 'ddl' | 'grant';
 
 /** Row-level data changes. */
 const DML_KEYWORDS = new Set([
-  'insert', 'update', 'delete', 'merge', 'replace',
+  'insert', 'update', 'delete', 'merge', 'replace', 'upsert',
   // Bulk data movement: rows in or out, no schema change.
   'copy', 'load', 'unload',
 ]);
@@ -1155,6 +1239,14 @@ function categoryOf(text: string): SqlStatementCategory {
     return inner === null ? 'read' : categoryOf(inner);
   }
 
+  if (kw === 'set') {
+    // MariaDB `SET STATEMENT … FOR <stmt>` needs what `<stmt>` needs: read as a
+    // SET it was `ddl`, so `… FOR GRANT …` passed a role without `grant`. Any
+    // other SET stays `ddl` below.
+    const inner = peelSetStatement(text);
+    if (inner !== null) return isBlankOrCommentsOnly(inner) ? 'ddl' : categoryOf(inner);
+  }
+
   if (kw === 'with') {
     let worst: SqlStatementCategory = 'read';
     for (const body of withCteBodies(text)) worst = widen(worst, categoryOf(body));
@@ -1241,6 +1333,10 @@ function sqlTextIsMutatingDml(text: string): boolean {
     const inner = peelExplainAnalyze(text);
     return inner !== null && sqlTextIsMutatingDml(inner);
   }
+  if (kw === 'set') {
+    const inner = peelSetStatement(text);
+    return inner !== null && sqlTextIsMutatingDml(inner);
+  }
   if (MUTATING_DML.has(kw)) return true;
   if (kw === 'with') {
     const bodies: string[] = [];
@@ -1301,6 +1397,10 @@ function sqlTextIsInsertOnlyWrite(text: string): boolean {
     const inner = peelExplainAnalyze(text);
     return inner !== null && sqlTextIsInsertOnlyWrite(inner);
   }
+  if (kw === 'set') {
+    const inner = peelSetStatement(text);
+    return inner !== null && sqlTextIsInsertOnlyWrite(inner);
+  }
   if (kw === 'insert') return !insertMayUpdateExisting(text);
   if (kw === 'with') {
     const bodies: string[] = [];
@@ -1329,7 +1429,8 @@ export function isPageableStatement(text: string, dialect?: string): boolean {
   if (verb === null || !PAGEABLE_VERBS.has(verb)) return false;
   // `WITH i AS (INSERT … RETURNING id) SELECT id FROM i` reports verb SELECT
   // but must not be nested for paging (Postgres: modifying WITH must be top-level).
-  return !isWriteStatement(text, dialect);
+  // By verb: a read that calls a side-effect function (DuckDB `read_csv`) still pages.
+  return !writesBySyntax(text, dialect);
 }
 
 /** Verbs that explain a statement: EXPLAIN everywhere, DESC / DESCRIBE on MySQL. */
@@ -1409,6 +1510,38 @@ function peelExplainAnalyze(text: string): string | null {
   }
   if (!runs) return null;
   return i < toks.length ? text.slice(toks[i]!.start) : '';
+}
+
+/**
+ * MariaDB's `SET STATEMENT var = value [, …] FOR <stmt>` runs `<stmt>` with
+ * those settings for its duration. Return `<stmt>`, or null when `text` is not
+ * one. A SET STATEMENT with no top-level `FOR` returns null too, and stays
+ * whatever a SET is to the caller. Reads canonical text, so a `FOR` in a
+ * string or comment is not the one found.
+ *
+ * Exported for `implicit-commit.ts`, not from the package.
+ */
+export function peelSetStatement(text: string): string | null {
+  let depth = 0;
+  let seen = 0;
+  for (const t of sqlTokens(text, SPLITTER_TOKENS)) {
+    if (isTrivia(t)) continue;
+    if (seen === 0) {
+      if (t.upper === '(' || t.upper === ';') continue;
+      if (t.upper !== 'SET') return null;
+      seen = 1;
+      continue;
+    }
+    if (seen === 1) {
+      if (t.upper !== 'STATEMENT') return null;
+      seen = 2;
+      continue;
+    }
+    if (t.upper === '(') depth++;
+    else if (t.upper === ')') depth--;
+    else if (depth === 0 && t.kind === 'word' && t.upper === 'FOR') return text.slice(t.end);
+  }
+  return null;
 }
 
 /**

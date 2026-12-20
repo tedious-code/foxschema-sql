@@ -52,6 +52,27 @@ Each dialect lives in `providers/<name>/<name>.sql-dialect.ts`.
   end a `--` review note, leaving the rest of the name as a statement. Dialect
   hooks that write their own `-- review:` notes should not put a raw catalog
   name into a comment; `keepCommentCommented` is the backstop.
+- **Upper-folding engines (Oracle, Db2)**: a name holding a lowercase letter
+  exists there only because it was created quoted, so `ident()` quotes it
+  (`"orderLines"`, `"Id"`); all-uppercase names stay bare. Applied only when
+  the target folds to uppercase and the mapping's `sourceDialect` does too;
+  cross-dialect from PostgreSQL/MySQL, `orders` stays bare and lands as
+  ORDERS. **A mapping with no `sourceDialect` folds** (the pre-2026-12-19
+  behaviour): the names could come from anywhere — the workflow bridge passed
+  none and a PostgreSQL→Oracle run created `APP."orders"` — so every caller
+  must pass both dialects. `generateObjectDdl(table, dialect)` takes the
+  dialect as required (it defaulted to Db2) and treats the object as that
+  engine's own. `DROP INDEX` and `DROP FOREIGN KEY/CONSTRAINT` use the
+  target's own name, not the uppercased compare key.
+- **Sequence START** (2026-12-19): a START-only difference changes the declared
+  start, never the live value. The ALTER carries `START WITH n` (PostgreSQL,
+  YugabyteDB, CockroachDB, MariaDB — checked live: the next value is unchanged)
+  and only when the start actually differs. `alterSequenceRestart` returning
+  `''` means "cannot": SQL Server and Db2 have only `RESTART` (moves the live
+  value), Oracle has neither (ORA-02283), so those get a `-- review:` note.
+  `RESTART WITH` used to be emitted whenever a start was known, so even an
+  INCREMENT change reset the sequence. (The hook keeps its old name,
+  `alterSequenceRestart`; its docstring describes the START WITH meaning.)
 - **Column names in a diff**: `ColumnDiff.name` is the uppercased match key, exactly
   like `tableName`. Use `source?.name ?? target?.name` for DDL, or you rename the
   user's `new col` to `NEW COL`.
@@ -82,7 +103,18 @@ Each dialect lives in `providers/<name>/<name>.sql-dialect.ts`.
   DROPs (2026-12-07), and PostgreSQL dropped a table before the FK, a function
   before its trigger and a type before its column.
 - **Defaults**: provider must hand back a *renderable* default (quoted for string
-  types). Cross-dialect, a default expression is flagged `-- review:` not emitted.
+  types). Cross-dialect only a literal travels — number, string (a PostgreSQL
+  `::type` cast is taken off), NULL — on CREATE TABLE, ADD COLUMN and MODIFY;
+  any other default (`nextval(…)`, `getdate()`) is a `-- review:` note. It used
+  to be emitted verbatim on CREATE / ADD COLUMN, and PostgreSQL→ClickHouse
+  failed for every serial table.
+- **Phantom diffs after the 2026-12-19 provider fixes** (one-time): Lokee
+  history and snapshots taken before it hold SQLite expression defaults without
+  parentheses (`datetime('now')`, now `(datetime('now'))`), SQLite UNIQUE
+  autoindexes without `constraint`, and Oracle CHAR-semantics / national string
+  types as byte lengths (`VARCHAR2(200)`, now `VARCHAR2(50 CHAR)`; `NVARCHAR2(40)`,
+  now `NVARCHAR2(20)`) and identities as ALWAYS. Comparing such a version with a
+  live read shows those columns as changed once; a fresh snapshot clears it.
 - **Cross-dialect procedural objects** (VIEW/FUNCTION/PROCEDURE/TRIGGER) are emitted
   as a `MANUAL REVIEW REQUIRED` comment block, never auto-translated.
 - **Catalog definitions are emitted whole**, comments included. A routine or
@@ -253,6 +285,52 @@ a function body is refused by the database:
   instance); ClickHouse (`readonly` is a per-query setting the adapter does
   not pass); Redis, MongoDB.
 
+### Dates, row counts and editor text (P1 round 2026-12)
+
+- **Zoneless temporals come back as text.** DATE is `YYYY-MM-DD`; DATETIME /
+  TIMESTAMP without zone are `YYYY-MM-DD HH:MM:SS[.f…]`, never shifted by the
+  app server's time zone. Zoned types (`timestamptz`, `datetimeoffset`, Oracle
+  `TIMESTAMP WITH TIME ZONE`) stay Dates. pg family and Redshift: per-client
+  `types` for 1082/1114. mysql2: `dateStrings: true`. SQL Server: mssql reads
+  them in UTC; the adapter turns them into text from column metadata, with
+  `nanosecondsDelta` for `datetime2`/`time`. Db2 already returns text.
+- **Oracle thin mode (oracledb 26):** `fetchAsString` ignores NLS and returns
+  `Date.toString()`, and the decoder floors TIMESTAMP fractions to
+  milliseconds (a WHERE on a microsecond value misses). The adapter reads DATE
+  / TIMESTAMP as wall-clock text with a per-execute `fetchTypeHandler`.
+  **Never set a session-wide `NLS_DATE_FORMAT`**: it breaks users'
+  `'01-JAN-24'` literals and `TO_CHAR(d)`. Fox's own writes (grid Save, Data
+  Peek, data migrate) wrap values in `TO_DATE(…,'YYYY-MM-DD HH24:MI:SS')` /
+  `TO_TIMESTAMP(…,'YYYY-MM-DD HH24:MI:SS.FF')` (rowDml `boundValue`).
+- **Data compare** compares temporal strings by value (`resultCellsEqual`): a
+  bare date equals midnight, ISO `T…Z` equals the space form, and fractions
+  compare at the shorter precision (Oracle ms vs PostgreSQL µs).
+- **Affected rows** are recorded per connection (`affected-rows.ts`,
+  `ConnectionFactory.affectedRows`): pg `rowCount`, mysql2 `affectedRows`,
+  oracledb `rowsAffected`, better-sqlite3 `changes`. mssql `rowsAffected` lists
+  trigger counts before the statement's own and counts `DECLARE x = …` as 1,
+  so the adapter takes the last count and only for INSERT/UPDATE/DELETE/MERGE.
+  Db2 (ibm_db `query()` gives none), DuckDB (returns a `Count` row),
+  ClickHouse, Redis, MongoDB report no count.
+- **Sequences after explicit ids:** an explicit-id INSERT leaves PostgreSQL /
+  CockroachDB / YugabyteDB sequences behind (SERIAL is a `nextval()` default,
+  not an identity column). Data migrate resyncs them after commit
+  (`sequence-resync.ts`), never below the sequence's last value or start.
+  SQL Server and TiDB move their counters themselves; Oracle and Db2 need DDL,
+  so the user gets a warning.
+- **Utilities probes:** TiDB `STATEMENTS_SUMMARY` has no `SUM_*` row columns
+  (use `AVG_* × EXEC_COUNT`). Db2 lock waits come from
+  `SYSIBMADM.MON_LOCKWAITS`; `MON_GET_APPL_LOCKWAIT` has no user ids, wait
+  time or statement text.
+- **MySQL-family executable comments:** MySQL runs `/*!…*/`, MariaDB `/*!` and
+  `/*M!`, TiDB `/*!` and `/*T!`; every other engine reads them as comments.
+  `splitSqlStatements(sql, dialects)` keeps one as statement text only when
+  every destination runs that prefix (a comment-only statement is an error on
+  Oracle and others); the editor passes the tab's destination dialects. The
+  gate and Safe mode classify the comment's content under each MySQL-family
+  reading regardless. MariaDB `SET STATEMENT … FOR <stmt>` is priced by
+  `<stmt>`.
+
 ## Per-dialect notes
 
 ### MySQL / MariaDB (`mysql.sql-dialect.ts`, shared)
@@ -263,7 +341,27 @@ a function body is refused by the database:
 - PK constraint is always named `PRIMARY`; `renderCreateTable` skips the
   `CONSTRAINT <name>` clause for that reserved name.
 - `modifyColumnStatements` = `MODIFY COLUMN` and **must re-state** `NOT NULL` +
-  `AUTO_INCREMENT` (MODIFY replaces the whole column definition).
+  `AUTO_INCREMENT` + `DEFAULT` (MODIFY replaces the whole column definition — a
+  type change lost the default on MySQL, MariaDB and TiDB until 2026-12-19).
+- **FK-backing index (error 1553)**: an FK needs an index starting with its
+  columns on the child table, and with its referenced columns on the parent
+  (the PK counts). `DROP INDEX` on the only such index fails ("needed in a
+  foreign key constraint") after everything before it committed. The FK is
+  **never** dropped and re-added to get round it: the catalog read carries no
+  ON DELETE / ON UPDATE rule and the re-add lost the parent's schema.
+  `mysqlIndexPlan` instead: a MODIFIED index is one
+  `ALTER TABLE t DROP INDEX x, ADD [UNIQUE] INDEX x (…)` on MySQL/MariaDB
+  (checked against the finished index set). **TiDB checks each part of a
+  multi-change ALTER**, so the one-statement form still fails there; it gets a
+  temporary copy of the old index (`x_fox_tmp`) that carries the FK across. A
+  REMOVED index whose job an ADDED index takes over is dropped after the
+  creates. One whose loss would leave an FK (child or parent side, read from
+  the whole compare) uncovered is kept, with a `-- review:` note. All checked
+  live on MySQL 8, MariaDB and TiDB, ON DELETE CASCADE intact.
+- **MariaDB sequences**: any `ALTER SEQUENCE` discards the cached block, so the
+  next value jumps to the end of it (1001 with the default cache of 1000). That
+  is not a reset — the value never goes back — but a `NOCACHE` sequence is the
+  only one whose next value stays exactly where it was.
 - `dropIndexStatement` ⇒ `DROP INDEX name ON table`.
 - `dropTriggerStatement` ⇒ `DROP TRIGGER IF EXISTS name` (no `ON table`).
 - `createTriggerStatement` ⇒ wrap body-only `ACTION_STATEMENT`.
@@ -299,6 +397,17 @@ a function body is refused by the database:
 ### SQL Server / Azure SQL (`sqlserver.sql-dialect.ts`; azure re-exports it)
 - **`sp_rename` and `ALTER COLUMN` are refused for a column a filtered index names** in its `WHERE` ("one or more objects access this column"), indexed or not. Fox's SQL Server index model has no filters; Rename Column scripts such indexes from `sys.indexes` when it runs.
 - `modifyColumnStatements` = `ALTER COLUMN`, must re-state nullability + `IDENTITY(1,1)`.
+  **A bound default constraint blocks a type change (error 5074)**, so the
+  statement lifts it off first and restores the same constraint — name and
+  `sys.default_constraints.definition` held in variables — after the ALTER,
+  all in one batch. When the generator sets a new default right after
+  (`modifyColumnStatements`' `defaultWillBeSet`), the old one is not put back:
+  `DEFAULT 'N/A'` cannot bind to the column once it is an int. The column
+  lookup uses the bare name (`sys.columns` has no brackets).
+- **Every T-SQL variable name is unique per statement** (`tsqlVariable`, a hash
+  of table, column and role: `@df_1x3k9`). The executor runs statements as
+  separate batches, but the downloadable script has no GO, so SSMS runs it as
+  one batch and a second `DECLARE @df` was Msg 134.
 - `dropIndexStatement` ⇒ `DROP INDEX name ON table`.
 - `dropTriggerStatement` ⇒ `DROP TRIGGER IF EXISTS schema.name`.
 - Default fallback `DROP CONSTRAINT IF EXISTS` is valid on SQL Server 2016+.
@@ -306,6 +415,17 @@ a function body is refused by the database:
 
 ### Oracle (`oracle.sql-dialect.ts`)
 - `modifyColumnStatements` = `MODIFY`, restate nullability.
+- Provider: `DATA_LENGTH` is bytes. CHAR-semantics strings are read from
+  `CHAR_LENGTH`/`CHAR_USED` and written `VARCHAR2(50 CHAR)` (a bare length
+  follows the target session's NLS_LENGTH_SEMANTICS); `NVARCHAR2`/`NCHAR` use
+  `CHAR_LENGTH` (DATA_LENGTH doubled them). `parseType` strips the `CHAR`/`BYTE`
+  qualifier so cross-dialect keeps the length. Identity generation comes from
+  `ALL_TAB_IDENTITY_COLS.GENERATION_TYPE` (+ `DEFAULT_ON_NULL` ⇒
+  `BY DEFAULT ON NULL`); it was hard-coded ALWAYS.
+- Sequences: `ALL_SEQUENCES` has no start column, and the provider reports
+  `MIN_VALUE` as the start, so a `START WITH 100 MINVALUE 1` sequence is created
+  on the target starting at 1. Only `LAST_NUMBER` (the cached high-water mark,
+  which moves with use) is available — an open decision, not fixed.
 - `dropIndexStatement` / `dropTriggerStatement` schema-prefixed, **no** `IF EXISTS`,
   **no** `ON table`.
 - `createTriggerStatement` — reconstruct from body-only `TRIGGER_BODY`, parsing
@@ -359,6 +479,19 @@ a function body is refused by the database:
 - `dropIndexStatement` / `dropTriggerStatement` ⇒ `IF EXISTS`, bare name (global namespace).
 - `dropForeignKeyStatement` ⇒ `-- review:` note (SQLite can't drop a constraint in
   place; the table must be recreated), never invalid SQL.
+- **UNIQUE constraints are `sqlite_autoindex_<table>_<n>` indexes** (`PRAGMA
+  index_list` origin `u`). The provider flags them `constraint: true` and lists
+  them in declaration order (index_list is newest-first; `<n>` follows the
+  CREATE TABLE order); the generator declares them as `UNIQUE (cols)` in CREATE
+  TABLE (`constraintsOnlyInCreateTable`, the FK matrix's "inline only") and
+  never as CREATE INDEX — the name is reserved for internal use. Adding or
+  dropping one on an existing table is a `-- review:` note. Only names starting
+  `sqlite_autoindex_` get this: another engine's named UNIQUE constraint
+  (`constraint: true` from SQL Server) stays a `CREATE UNIQUE INDEX` under its
+  own name.
+- Provider: `dflt_value` drops the parentheses of an expression default
+  (`DEFAULT (datetime('now'))` reads `datetime('now')`, which is a syntax error
+  after DEFAULT); anything not a literal or `CURRENT_*` is wrapped again.
 
 ### Redshift (`redshift.sql-dialect.ts`)
 - Postgres subset. `modifyColumnStatements` ⇒ `-- review:` (no in-place ALTER type).
@@ -366,7 +499,10 @@ a function body is refused by the database:
 
 ### ClickHouse (`clickhouse.sql-dialect.ts`)
 - A sorting-key column cannot be renamed or retyped. `MODIFY COLUMN` keeps the default and comment; a nullable column must stay `Nullable(T)` — `LowCardinality(Nullable(T))` for dictionary encoding — or its NULLs fail to convert.
-- `nullableTypeWrapper` ⇒ `Nullable(T)`; generator skips `NULL`/`NOT NULL` keywords.
+- `nullableTypeWrapper` ⇒ `Nullable(T)`; generator skips `NULL`/`NOT NULL` keywords
+  but still emits `DEFAULT` after the wrapped type (CREATE TABLE, ADD COLUMN) —
+  it skipped the default too until 2026-12-19, so every default was lost.
+  A type-only `MODIFY COLUMN` keeps the existing default (checked live).
 - The provider unwraps `Nullable(T)` into `type: T, nullable: true`, so
   `modifyColumnStatements` re-wraps the type itself (MODIFY replaces the type).
   **`Nullable(T)` → `T` is a `-- review:` note, never DDL**: the mutation fails on

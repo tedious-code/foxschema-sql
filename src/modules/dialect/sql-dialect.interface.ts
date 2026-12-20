@@ -69,7 +69,19 @@ export interface SqlDialect {
    * so a dialect can skip re-stating NULL/NOT NULL when it hasn't changed — Oracle
    * rejects `MODIFY col ... NOT NULL` on a column that is already NOT NULL (ORA-01442).
    */
-  modifyColumnStatements(tableName: string, colName: string, col: ColumnSpec, currentNullable?: boolean): string[];
+  modifyColumnStatements(
+    tableName: string,
+    colName: string,
+    col: ColumnSpec,
+    currentNullable?: boolean,
+    /**
+     * `defaultWillBeSet`: the generator calls `setDefaultStatements` for this
+     * column right after, so a dialect that has to lift the old default off
+     * around the ALTER (SQL Server) must not put it back — it may not even
+     * convert to the new type.
+     */
+    context?: { defaultWillBeSet?: boolean }
+  ): string[];
 
   /** Full ALTER TABLE ... DROP [COLUMN] statement. */
   dropColumnStatement(tableName: string, colName: string): string;
@@ -388,10 +400,12 @@ export interface SqlDialect {
   dropTypeStatement?(name: string, type: TableSchema | undefined, ifExists: boolean): string;
 
   /**
-   * The `ALTER SEQUENCE` clause that re-aligns the sequence's next value, returned with
-   * a leading space (e.g. ` RESTART WITH 1000`). Defaults to ` RESTART WITH <start>`.
-   * Oracle overrides this (different syntax / not supported pre-18c) to return '' so no
-   * invalid clause is emitted.
+   * The `ALTER SEQUENCE` clause that changes only the sequence's declared start, returned
+   * with a leading space (e.g. ` START WITH 1000`). Emitted only when the source and target
+   * starts differ. Defaults to ` START WITH <start>`. It must never move the live value
+   * (`RESTART` does), so an engine whose only option is RESTART returns '' (SQL Server,
+   * Db2; Oracle has no way to change START WITH) and the generator writes a review note
+   * instead of a clause.
    */
   alterSequenceRestart?(start: string): string;
 }

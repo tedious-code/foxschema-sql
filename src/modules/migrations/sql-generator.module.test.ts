@@ -26,7 +26,8 @@ describe('SqlGeneratorModule.generateObjectDdl', () => {
           { name: 'ORDER_ID', type: 'INTEGER', nullable: false, primaryKey: true },
           { name: 'LINE_NO', type: 'INTEGER', nullable: false, primaryKey: true },
         ],
-      })
+      }),
+      'db2'
     );
     expect(ddl).toContain('CONSTRAINT PK_ORDERS PRIMARY KEY (ORDER_ID, LINE_NO)');
     // must NOT inline PRIMARY KEY per column (invalid for composite keys)
@@ -38,14 +39,16 @@ describe('SqlGeneratorModule.generateObjectDdl', () => {
       tableSchema({
         name: 'T',
         columns: [{ name: 'ID', type: 'INTEGER', nullable: false, primaryKey: true, identity: true, identityGeneration: 'ALWAYS' }],
-      })
+      }),
+      'db2'
     );
     expect(ddl).toContain('GENERATED ALWAYS AS IDENTITY');
   });
 
   it('renders a sequence with its attributes', () => {
     const ddl = gen.generateObjectDdl(
-      tableSchema({ name: 'SEQ', objectType: 'SEQUENCE', sequence: { dataType: 'BIGINT', start: '1', increment: '1', cache: 20 } })
+      tableSchema({ name: 'SEQ', objectType: 'SEQUENCE', sequence: { dataType: 'BIGINT', start: '1', increment: '1', cache: 20 } }),
+      'db2'
     );
     expect(ddl).toContain('CREATE SEQUENCE IF NOT EXISTS SEQ AS BIGINT START WITH 1 INCREMENT BY 1');
     expect(ddl).toContain('CACHE 20');
@@ -53,7 +56,8 @@ describe('SqlGeneratorModule.generateObjectDdl', () => {
 
   it('renders a structured type with its attributes', () => {
     const ddl = gen.generateObjectDdl(
-      tableSchema({ name: 'ADDR', objectType: 'TYPE', userType: { attributes: [{ name: 'STREET', type: 'VARCHAR(100)' }] } })
+      tableSchema({ name: 'ADDR', objectType: 'TYPE', userType: { attributes: [{ name: 'STREET', type: 'VARCHAR(100)' }] } }),
+      'db2'
     );
     expect(ddl).toContain('CREATE TYPE ADDR AS (');
     expect(ddl).toContain('STREET VARCHAR(100)');
@@ -1099,7 +1103,10 @@ describe('SqlGeneratorModule.generateMigrationPlan', () => {
     expect(stmts.some((s) => /DROP CONSTRAINT/i.test(s))).toBe(false);
   });
 
-  it('emits RESTART WITH for a MODIFIED sequence start value (and Oracle omits it)', () => {
+  // A START difference never restarts the live sequence any more — see
+  // sql-generator.convergence.test.ts. SQL Server has no START WITH in ALTER
+  // SEQUENCE, so it gets a review note; Oracle the same.
+  it('does not RESTART a MODIFIED sequence for a start-value difference (SQL Server, Oracle: review note)', () => {
     const seqDiff = (start: string): TableDiff => ({
       tableName: 'ORDER_SEQ', objectType: 'SEQUENCE', status: 'MODIFIED',
       columnDiffs: [], indexDiffs: [], foreignKeyDiffs: [],
@@ -1107,8 +1114,9 @@ describe('SqlGeneratorModule.generateMigrationPlan', () => {
       targetTable: tableSchema({ name: 'ORDER_SEQ', objectType: 'SEQUENCE', sequence: { start: '1', increment: '1' } }),
     });
     const ss = gen.generateMigrationPlan([seqDiff('1000')], 'sqlserver', { targetSchema: 'demo_b' }).flatMap((s) => s.statements);
-    expect(ss.some((s) => /ALTER SEQUENCE .*RESTART WITH 1000/.test(s))).toBe(true);
-    // Oracle can't RESTART portably → no RESTART clause
+    expect(ss.some((s) => /RESTART/i.test(s))).toBe(false);
+    expect(ss.some((s) => /^-- review: .*START WITH 1000/.test(s))).toBe(true);
+    // Oracle cannot change START either → no RESTART clause
     const ora = gen.generateMigrationPlan([seqDiff('1000')], 'oracle', { targetSchema: 'DEMO_B' }).flatMap((s) => s.statements);
     expect(ora.some((s) => /ALTER SEQUENCE/.test(s))).toBe(true);
     expect(ora.some((s) => /RESTART/i.test(s))).toBe(false);
@@ -1355,7 +1363,8 @@ describe('SqlGeneratorModule foreign key hardening', () => {
             referencedColumns: [],
           },
         ],
-      })
+      }),
+      'db2'
     );
     expect(ddl).toContain('-- review: skip FK fk_child_parent');
     expect(ddl).not.toContain('REFERENCES parent ()');
@@ -1377,7 +1386,8 @@ describe('SqlGeneratorModule foreign key hardening', () => {
             referencedColumns: ['id'],
           },
         ],
-      })
+      }),
+      'db2'
     );
     expect(ddl).toContain('-- review: skip FK fk_bad');
     expect(ddl).not.toMatch(/REFERENCES parent \(/);
@@ -1396,7 +1406,8 @@ describe('SqlGeneratorModule foreign key hardening', () => {
             referencedColumns: ['id'],
           },
         ],
-      })
+      }),
+      'postgres'
     );
     expect(ddl).toContain(
       'ALTER TABLE child ADD CONSTRAINT fk_ok FOREIGN KEY (parent_id) REFERENCES parent (id);'
@@ -1481,8 +1492,11 @@ describe('role membership speaks each engine’s own syntax', () => {
   it('uses the SQL standard where the engine takes it', () => {
     for (const d of ['postgres', 'mysql', 'mariadb', 'oracle']) {
       const sql = sqlFor(d, 'foxmember');
-      expect(sql, d).toContain('GRANT foxrole TO foxmember;');
-      expect(sql, d).toContain('REVOKE foxrole FROM gone;');
+      // Oracle folds unquoted names to uppercase, so a lowercase role name
+      // from its catalog was created quoted and is emitted quoted.
+      const role = d === 'oracle' ? '"foxrole"' : 'foxrole';
+      expect(sql, d).toContain(`GRANT ${role} TO foxmember;`);
+      expect(sql, d).toContain(`REVOKE ${role} FROM gone;`);
       // Db2's shape must not leak into the others.
       expect(sql, d).not.toContain('GRANT ROLE');
     }
@@ -1497,8 +1511,8 @@ describe('role membership speaks each engine’s own syntax', () => {
 
   it('keeps Db2’s own shape, which names the member kind', () => {
     const sql = sqlFor('db2', 'FOXMEMBER');
-    expect(sql).toContain('GRANT ROLE foxrole TO USER FOXMEMBER;');
-    expect(sql).toContain('REVOKE ROLE foxrole FROM USER gone;');
+    expect(sql).toContain('GRANT ROLE "foxrole" TO USER FOXMEMBER;');
+    expect(sql).toContain('REVOKE ROLE "foxrole" FROM USER gone;');
   });
 });
 
@@ -1558,7 +1572,8 @@ describe('ClickHouse CREATE TABLE uses ENGINE / ORDER BY, not a PRIMARY KEY cons
     expect(pg).toContain('CONSTRAINT PRIMARY_KEY PRIMARY KEY (id)');
     expect(pg).not.toMatch(/ENGINE/);
     const db2 = gen.generateObjectDdl(coupons, 'db2');
-    expect(db2).toContain('CONSTRAINT PRIMARY_KEY PRIMARY KEY (id)');
+    // Db2 folds to uppercase: the lowercase column was created quoted.
+    expect(db2).toContain('CONSTRAINT PRIMARY_KEY PRIMARY KEY ("id")');
     expect(db2).not.toMatch(/ENGINE/);
   });
 

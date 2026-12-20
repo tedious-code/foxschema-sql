@@ -114,7 +114,12 @@ const mysqlDialect: SqlDialect = {
     const nullClause = col.nullable ? '' : ' NOT NULL';
     const identity = col.identity ? ' AUTO_INCREMENT' : '';
     const collateClause = col.collation ? ` COLLATE ${col.collation}` : '';
-    return [`ALTER TABLE ${tableName} MODIFY COLUMN ${colName} ${col.type}${collateClause}${identity}${nullClause};`];
+    // MODIFY COLUMN replaces the whole column definition, so a DEFAULT it does
+    // not restate is dropped — a type change silently lost the column's
+    // default (seen on TiDB; MySQL and MariaDB behave the same). The generator
+    // strips the default cross-dialect, so this only restates a same-dialect one.
+    const defaultClause = col.defaultValue ? ` DEFAULT ${col.defaultValue}` : '';
+    return [`ALTER TABLE ${tableName} MODIFY COLUMN ${colName} ${col.type}${collateClause}${identity}${nullClause}${defaultClause};`];
   },
 
   dropColumnStatement(tableName: string, colName: string): string {

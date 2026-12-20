@@ -17,6 +17,7 @@ import {
   categoriesBySyntax,
   firstKeyword,
   isTransactionControl,
+  peelSetStatement,
   splitSqlStatements,
   statementsSentByAnyReading,
   stripSqlStringsAndComments,
@@ -108,7 +109,9 @@ export function implicitCommitReason(dialect: string, sql: string): string | nul
   if (!dialectHasTransactions(key)) {
     return `${name} has no transaction here, so every statement is permanent as it runs.`;
   }
-  for (const text of statementsOf(sql, key)) {
+  for (const statement of statementsOf(sql, key)) {
+    // MariaDB `SET STATEMENT … FOR ALTER …` commits as the ALTER does.
+    const text = peelSetStatement(statement) ?? statement;
     const keyword = firstKeyword(text);
     if (!keyword) continue;
     if (isTransactionControl(text)) {
