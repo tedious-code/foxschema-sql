@@ -112,7 +112,19 @@ export class CompareModule {
         const orderByChanged = !this.sameColumns(source.orderBy, target.orderBy);
 
         // Sequences and user-defined types carry their state in dedicated fields
-        const sequenceChanged = JSON.stringify(source.sequence ?? {}) !== JSON.stringify(target.sequence ?? {});
+        // An unknown attribute is not a difference: Oracle's catalog has no
+        // start column and Oracle sequences have no data type, so its provider
+        // reports neither (against PostgreSQL's 1 and bigint, say).
+        const known = (k: 'start' | 'dataType') => source.sequence?.[k] !== undefined && target.sequence?.[k] !== undefined;
+        const startKnown = known('start');
+        const typeKnown = known('dataType');
+        const comparableSequence = (seq: TableSchema['sequence']) =>
+          JSON.stringify({
+            ...seq,
+            start: startKnown ? seq?.start : undefined,
+            dataType: typeKnown ? seq?.dataType?.toLowerCase() : undefined,
+          });
+        const sequenceChanged = comparableSequence(source.sequence) !== comparableSequence(target.sequence);
         const userTypeChanged = JSON.stringify(source.userType ?? {}) !== JSON.stringify(target.userType ?? {});
 
         // Index renames (same columns/unique, different name) stay in indexDiffs for

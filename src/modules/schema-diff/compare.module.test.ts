@@ -127,6 +127,26 @@ describe('CompareModule.compare', () => {
     expect(r.tables[0].status).toBe('MODIFIED');
   });
 
+  it('does not flag a sequence whose start is unknown on one side (Oracle has none)', async () => {
+    const src = table({ name: 'S', objectType: 'SEQUENCE', sequence: { increment: '1', minValue: '1', cache: 20 } });
+    const tgt = table({ name: 'S', objectType: 'SEQUENCE', sequence: { start: '1', increment: '1', minValue: '1', cache: 20 } });
+    expect((await cmp.compare([src], [tgt])).tables[0].status).toBe('UNCHANGED');
+    expect((await cmp.compare([tgt], [src])).tables[0].status).toBe('UNCHANGED');
+    // a start known on both sides still counts
+    const moved = table({ name: 'S', objectType: 'SEQUENCE', sequence: { start: '100', increment: '1', minValue: '1', cache: 20 } });
+    expect((await cmp.compare([moved], [tgt])).tables[0].status).toBe('MODIFIED');
+  });
+
+  it('does not flag a sequence whose data type is unknown on one side (Oracle sequences have none)', async () => {
+    const oracle = table({ name: 'S', objectType: 'SEQUENCE', sequence: { increment: '1', minValue: '1', maxValue: '1000', cycle: false, cache: 20 } });
+    const pg = table({ name: 'S', objectType: 'SEQUENCE', sequence: { dataType: 'bigint', start: '1', increment: '1', minValue: '1', maxValue: '1000', cycle: false, cache: 20 } });
+    expect((await cmp.compare([oracle], [pg])).tables[0].status).toBe('UNCHANGED');
+    expect((await cmp.compare([pg], [oracle])).tables[0].status).toBe('UNCHANGED');
+    // a data type known on both sides still counts
+    const int = table({ name: 'S', objectType: 'SEQUENCE', sequence: { ...pg.sequence, dataType: 'integer' } });
+    expect((await cmp.compare([int], [pg])).tables[0].status).toBe('MODIFIED');
+  });
+
   it('compares foreign keys ignoring the schema of the referenced table', async () => {
     const fk = { name: 'FK', columns: ['OID'], referencedColumns: ['ID'] };
     const src = table({ name: 'A', foreignKeys: [{ ...fk, referencedTable: 'HUY.ORDERS' }] });

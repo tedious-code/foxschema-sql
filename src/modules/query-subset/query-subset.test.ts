@@ -23,8 +23,8 @@ describe('accepts exactly the shapes the app emits', () => {
       expect(intent.kind, style).toBe('insert');
       if (intent.kind === 'insert') {
         expect(intent.table, style).toBe('users');
-        expect(intent.assignments.map((a) => a.column), style).toEqual(['id', 'name']);
-        expect(intent.assignments.map((a) => subsetValue(a.value, ['A', 'B'])), style).toEqual([
+        expect(intent.rows[0]!.map((a) => a.column), style).toEqual(['id', 'name']);
+        expect(intent.rows[0]!.map((a) => subsetValue(a.value, ['A', 'B'])), style).toEqual([
           'A',
           'B',
         ]);
@@ -377,5 +377,33 @@ describe('binds a stored document only when asked, and never one with a $ key', 
 
   it('refuses a value that is not a plain document', () => {
     expect(() => subsetValue(p0, [new Map([['a', 1]])], { document: true })).toThrow(/plain object/);
+  });
+});
+
+describe('multi-row INSERT', () => {
+  it('reads every row of VALUES (…), (…), with bind parameters numbered across rows', () => {
+    const intent = ok('INSERT INTO t (a, b) VALUES (?, ?), (?, ?)');
+    if (intent.kind !== 'insert') throw new Error('shape');
+    expect(intent.rows).toHaveLength(2);
+    expect(intent.rows.map((r) => r.map((a) => a.column))).toEqual([
+      ['a', 'b'],
+      ['a', 'b'],
+    ]);
+    expect(intent.rows.map((r) => r.map((a) => subsetValue(a.value, [1, 2, 3, 4])))).toEqual([
+      [1, 2],
+      [3, 4],
+    ]);
+    const literal = ok("INSERT INTO t (a, b) VALUES (1, 'x, y'),(2,'z')");
+    if (literal.kind !== 'insert') throw new Error('shape');
+    expect(literal.rows.map((r) => r.map((a) => subsetValue(a.value, [])))).toEqual([
+      [1, 'x, y'],
+      [2, 'z'],
+    ]);
+  });
+
+  it('names the row whose value count is wrong, instead of a misleading message', () => {
+    expect(err('INSERT INTO t (a, b) VALUES (1, 2), (3)')).toMatch(/row 2 has 1 value.*2 columns/);
+    expect(err('INSERT INTO t (a, b) VALUES (1, 2), 3')).toMatch(/VALUES/);
+    expect(err('INSERT INTO t (a, b) VALUES (1, 2) (3, 4)')).toMatch(/VALUES/);
   });
 });
