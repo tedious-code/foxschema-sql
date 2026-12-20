@@ -97,6 +97,48 @@ function parseSqlServerType(raw: string) {
   return parsed;
 }
 
+/** `value` as the inside of a T-SQL string literal. */
+function sqlLiteral(value: string): string {
+  return value.replace(/'/g, "''");
+}
+
+/**
+ * A T-SQL variable name unique to one statement's purpose.
+ *
+ * The executor runs each statement as its own batch, but the downloadable
+ * script has no GO separators, so SSMS runs it as one batch — and a second
+ * `DECLARE @df` there is Msg 134 ("variable name has already been declared").
+ * The name is derived from what the statement touches (FNV-1a of table, column
+ * and role), so the same script always gets the same names.
+ */
+function tsqlVariable(prefix: string, ...parts: string[]): string {
+  let hash = 0x811c9dc5;
+  for (const ch of parts.join('\u0000')) {
+    hash ^= ch.codePointAt(0)!;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return `@${prefix}_${hash.toString(36)}`;
+}
+
+/**
+ * T-SQL that drops the default constraint bound to a column, if there is one,
+ * leaving its name in `df` (and, with `dd`, its expression there). Defaults
+ * are system-named (DF__…), so the name is looked up. `colName` arrives ready
+ * to emit — bracketed when it has to be — while `sys.columns` holds the bare
+ * name.
+ */
+function dropDefaultConstraintSql(tableName: string, colName: string, df: string, dd?: string): string {
+  const bare = /^\[.*\]$/s.test(colName) ? colName.slice(1, -1).replace(/\]\]/g, ']') : colName;
+  return (
+    (dd
+      ? `DECLARE ${df} sysname, ${dd} nvarchar(max); SELECT ${df} = dc.name, ${dd} = dc.definition FROM sys.default_constraints dc `
+      : `DECLARE ${df} sysname; SELECT ${df} = dc.name FROM sys.default_constraints dc `) +
+    `JOIN sys.columns c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id ` +
+    `WHERE dc.parent_object_id = OBJECT_ID('${sqlLiteral(tableName)}') AND c.name = '${sqlLiteral(bare)}'; ` +
+    `IF ${df} IS NOT NULL EXEC('ALTER TABLE ${sqlLiteral(tableName)} DROP CONSTRAINT [' + ${df} + ']');`
+  );
+}
+
 export const sqlServerSqlDialect: SqlDialect = {
   identityClause(c: ColumnSpec): string {
     return c.identity ? ` IDENTITY(1,1)` : '';
@@ -122,11 +164,27 @@ export const sqlServerSqlDialect: SqlDialect = {
     return `ALTER TABLE ${tableName} ADD ${colDef};`;
   },
 
-  modifyColumnStatements(tableName: string, colName: string, col: ColumnSpec): string[] {
+  modifyColumnStatements(tableName: string, colName: string, col: ColumnSpec, _currentNullable?: boolean, context?: { defaultWillBeSet?: boolean }): string[] {
     const nullClause = col.nullable ? ' NULL' : ' NOT NULL';
     const identity = col.identity ? ' IDENTITY(1,1)' : '';
     const collateClause = col.collation ? ` COLLATE ${col.collation}` : '';
-    return [`ALTER TABLE ${tableName} ALTER COLUMN ${colName} ${col.type}${collateClause}${identity}${nullClause};`];
+    const alter = `ALTER TABLE ${tableName} ALTER COLUMN ${colName} ${col.type}${collateClause}${identity}${nullClause};`;
+    const df = tsqlVariable('df', tableName, colName, 'modify');
+    // The generator sets a new default right after (setDefaultStatements), so
+    // the old one is only lifted off. Putting it back first could fail on the
+    // new type — `DEFAULT 'N/A'` on what is now an int — after the ALTER ran.
+    if (context?.defaultWillBeSet) return [`${dropDefaultConstraintSql(tableName, colName, df)} ${alter}`];
+    const dd = tsqlVariable('dd', tableName, colName, 'modify');
+    // ALTER COLUMN to another type fails with error 5074 while a default
+    // constraint is bound to the column ("The object 'DF__…' is dependent on
+    // column"). So the constraint is lifted off and put back unchanged — same
+    // name, same expression, read from the catalog — around the ALTER. What
+    // the default *should* be is `setDefaultStatements`' business, which the
+    // generator calls after this when it differs. One statement, because the
+    // executor runs each as its own batch and @df/@dd must survive the ALTER.
+    const restore =
+      ` IF ${df} IS NOT NULL EXEC('ALTER TABLE ${sqlLiteral(tableName)} ADD CONSTRAINT [' + ${df} + '] DEFAULT ' + ${dd} + ' FOR ${sqlLiteral(colName)}');`;
+    return [`${dropDefaultConstraintSql(tableName, colName, df, dd)} ${alter}${restore}`];
   },
 
   dropColumnStatement(tableName: string, colName: string): string {
@@ -138,12 +196,7 @@ export const sqlServerSqlDialect: SqlDialect = {
     // by looking its name up dynamically (same pattern preDropTableStatements uses for
     // FKs), then add the new default. Emitted as one T-SQL batch — the executor runs each
     // statement as its own batch, so DECLARE/EXEC/ALTER together is fine.
-    const dropExisting =
-      `DECLARE @df sysname; ` +
-      `SELECT @df = dc.name FROM sys.default_constraints dc ` +
-      `JOIN sys.columns c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id ` +
-      `WHERE dc.parent_object_id = OBJECT_ID('${tableName}') AND c.name = '${colName}'; ` +
-      `IF @df IS NOT NULL EXEC('ALTER TABLE ${tableName} DROP CONSTRAINT [' + @df + ']');`;
+    const dropExisting = dropDefaultConstraintSql(tableName, colName, tsqlVariable('df', tableName, colName, 'default'));
     if (defaultValue === undefined) return [dropExisting];
     return [`${dropExisting} ALTER TABLE ${tableName} ADD DEFAULT ${defaultValue} FOR ${colName};`];
   },
@@ -202,6 +255,12 @@ export const sqlServerSqlDialect: SqlDialect = {
     return `CREATE TYPE ${schema.name} FROM ${u.sourceType};`;
   },
 
+  // ALTER SEQUENCE has RESTART [WITH] but no START WITH, and RESTART moves the
+  // live value. '' makes the generator emit a review note for a START difference.
+  alterSequenceRestart(): string {
+    return '';
+  },
+
   // SQL Server has no CREATE SEQUENCE IF NOT EXISTS — use an OBJECT_ID existence check.
   wrapCreateSequence(qualifiedName: string, createSql: string): string {
     const escaped = qualifiedName.replace(/'/g, "''");
@@ -213,11 +272,12 @@ export const sqlServerSqlDialect: SqlDialect = {
   // (not in the current migration plan) still reference this one.
   preDropTableStatements(tableName: string): string[] {
     const escaped = tableName.replace(/'/g, "''");
+    const v = tsqlVariable('s', tableName, 'predrop');
     return [
-      `DECLARE @s NVARCHAR(MAX)=N'';` +
-      `SELECT @s+=N'ALTER TABLE '+QUOTENAME(SCHEMA_NAME(fk.schema_id))+N'.'+QUOTENAME(OBJECT_NAME(fk.parent_object_id))+N' DROP CONSTRAINT '+QUOTENAME(fk.name)+N';'` +
+      `DECLARE ${v} NVARCHAR(MAX)=N'';` +
+      `SELECT ${v}+=N'ALTER TABLE '+QUOTENAME(SCHEMA_NAME(fk.schema_id))+N'.'+QUOTENAME(OBJECT_NAME(fk.parent_object_id))+N' DROP CONSTRAINT '+QUOTENAME(fk.name)+N';'` +
       ` FROM sys.foreign_keys fk WHERE fk.referenced_object_id=OBJECT_ID(N'${escaped}');` +
-      `IF @s<>N'' EXEC sp_executesql @s`,
+      `IF ${v}<>N'' EXEC sp_executesql ${v}`,
     ];
   },
 

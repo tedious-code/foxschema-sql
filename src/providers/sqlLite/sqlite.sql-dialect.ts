@@ -94,7 +94,12 @@ export const sqliteSqlDialect: SqlDialect = {
     return `-- review: SQLite cannot DROP a foreign key (${fkName}) in place — recreate ${tableName} to remove it`;
   },
 
-  dropIndexStatement(indexName: string, _qualifiedTable: string): string {
+  dropIndexStatement(indexName: string, qualifiedTable: string, index?: IndexInfo): string {
+    // A UNIQUE constraint's `sqlite_autoindex_*` index cannot be dropped
+    // ("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped").
+    if (index?.constraint && /^sqlite_autoindex_/i.test(indexName)) {
+      return `-- review: SQLite cannot drop the UNIQUE constraint behind ${indexName} in place — recreate ${qualifiedTable} to remove it`;
+    }
     return `DROP INDEX IF EXISTS ${indexName};`;
   },
 
@@ -106,6 +111,14 @@ export const sqliteSqlDialect: SqlDialect = {
    * this hook moves the qualifier across.
    */
   createIndexStatement(index: IndexInfo, qualifiedTable: string): string {
+    // A UNIQUE constraint lives in CREATE TABLE (the generator declares it
+    // there for a new table); its `sqlite_autoindex_*` name is reserved, so
+    // CREATE INDEX on it fails, and SQLite has no ADD CONSTRAINT.
+    // Only SQLite's own autoindex names are refused; another engine's named
+    // UNIQUE constraint (constraint: true from SQL Server) is a plain unique index.
+    if (index.constraint && /^sqlite_autoindex_/i.test(index.name)) {
+      return `-- review: SQLite cannot add the UNIQUE constraint (${index.columns.join(', ')}) behind ${index.name} in place — recreate ${qualifiedTable} to apply it`;
+    }
     const dot = qualifiedTable.lastIndexOf('.');
     const schema = dot < 0 ? '' : qualifiedTable.slice(0, dot);
     const table = dot < 0 ? qualifiedTable : qualifiedTable.slice(dot + 1);

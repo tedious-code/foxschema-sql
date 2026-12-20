@@ -227,6 +227,12 @@ export const db2SqlDialect: SqlDialect = {
     return db2Drop('SEQUENCE', name);
   },
 
+  // ALTER SEQUENCE has RESTART but no START WITH, and RESTART moves the live
+  // value. '' makes the generator emit a review note for a START difference.
+  alterSequenceRestart(): string {
+    return '';
+  },
+
   dropFunctionStatement(name: string, _version?: string): string {
     return db2Drop('FUNCTION', name);
   },

@@ -104,6 +104,13 @@ const RESERVED_WORDS: ReadonlySet<string> = new Set([
   'UPDATE', 'USER', 'USING', 'VALUES', 'VIEW', 'WHEN', 'WHERE', 'WITH',
 ]);
 
+/**
+ * Engines that fold an unquoted identifier to UPPERCASE. Their catalogs hold a
+ * name in lowercase or mixed case only because somebody created it quoted, so
+ * emitting it bare renames it: `"orderLines"` came back as ORDERLINES.
+ */
+const UPPER_FOLDING_DIALECTS: ReadonlySet<string> = new Set(['oracle', 'db2']);
+
 function isBareIdentifier(name: string): boolean {
   if (!/^[A-Za-z_][A-Za-z0-9_$#]*$/.test(name)) return false;
   return !RESERVED_WORDS.has(name.toUpperCase());
@@ -244,6 +251,31 @@ export class SqlGeneratorModule {
   private quoteIdentifier: (name: string) => string = ansiQuoteIdentifier;
 
   /**
+   * Quote any name holding a lowercase letter, so it keeps its case. True when
+   * the target folds unquoted names to uppercase and the names are known to
+   * come from an engine that does the same — there, lowercase only exists
+   * quoted. Cross-dialect from PostgreSQL or MySQL, `orders` stays bare and
+   * lands as ORDERS, which is what such a migration wants.
+   *
+   * A migration whose mapping names no source dialect folds, as before this
+   * existed: the names could be from anywhere (the workflow bridge passed none
+   * and a PostgreSQL→Oracle run created APP."orders"), and folding is the
+   * failure that loses nothing but case. Every same-engine caller in the repo
+   * passes `sourceDialect`. `generateObjectDdl` renders one engine's own
+   * catalog object for that engine, so it preserves. Set per entry point,
+   * like `quoteIdentifier`.
+   */
+  private preserveLowercase = false;
+
+  /** Per-run identifier settings, from the target dialect and the mapping. */
+  private useDialect(dialect: SqlDialect, dialectStr: string, mapping?: SchemaMapping): void {
+    this.quoteIdentifier = dialect.quoteIdentifier ?? ansiQuoteIdentifier;
+    this.dialectName = dialectStr;
+    const folds = (name: string | undefined) => UPPER_FOLDING_DIALECTS.has((name ?? '').toLowerCase());
+    this.preserveLowercase = folds(mapping?.targetDialect ?? dialectStr) && folds(mapping?.sourceDialect);
+  }
+
+  /**
    * Dialect name for the run in progress, for the capability matrices that are
    * keyed by name rather than by strategy object (`dialectSupportsFk`).
    */
@@ -277,6 +309,26 @@ export class SqlGeneratorModule {
     return statement;
   }
 
+  /**
+   * True when a constraint can only be declared in CREATE TABLE — the engine
+   * has no ALTER TABLE ADD CONSTRAINT but takes constraints inline (SQLite).
+   * The FK matrix records exactly that, and it holds for UNIQUE as well.
+   */
+  private constraintsOnlyInCreateTable(): boolean {
+    const fk = this.fkSupport();
+    return !fk.alterAdd && fk.createInline;
+  }
+
+  /**
+   * An index that `renderCreateTable` declares as a UNIQUE constraint: one
+   * SQLite created and named itself (`sqlite_autoindex_<table>_<n>`). Any
+   * other constraint index — a named UNIQUE constraint read from SQL Server,
+   * say — is an ordinary CREATE UNIQUE INDEX here, which keeps its name.
+   */
+  private declaredInCreateTable(idx: IndexInfo): boolean {
+    return !!idx.constraint && idx.unique && /^sqlite_autoindex_/i.test(idx.name) && this.constraintsOnlyInCreateTable();
+  }
+
   /** What this dialect can do with foreign keys. Empty name ⇒ the full matrix. */
   private fkSupport(): FkFeatureSupport {
     return dialectSupportsFk(this.dialectName);
@@ -297,7 +349,8 @@ export class SqlGeneratorModule {
    */
   private ident(name: string): string {
     const flat = flattenIdentifier(name);
-    if (isBareIdentifier(flat) || isWellFormedQuotedIdentifier(flat)) return flat;
+    if (isWellFormedQuotedIdentifier(flat)) return flat;
+    if (isBareIdentifier(flat) && !(this.preserveLowercase && /[a-z]/.test(flat))) return flat;
     return this.quoteIdentifier(flat);
   }
 
@@ -459,6 +512,34 @@ export class SqlGeneratorModule {
     return lines;
   }
 
+  /**
+   * The DEFAULT to emit for a new column, or undefined.
+   *
+   * Same dialect: the catalog's default as it stands. Cross-dialect only a
+   * literal travels — a number, a string, NULL, with a PostgreSQL `::type`
+   * cast taken off. Anything else is the source engine's SQL
+   * (`nextval('orders_id_seq'::regclass)`, `getdate()`, `now()`): emitting it
+   * failed the CREATE for every serial table going to ClickHouse, so it is a
+   * review note instead, as the MODIFY path already did.
+   */
+  private defaultForTarget(column: string, value: string | undefined, mapping: SchemaMapping | undefined, notes?: string[]): string | undefined {
+    if (!value) return undefined;
+    if (!this.isCrossDialect(mapping)) return this.requalifyDefault(value, mapping);
+    let literal = value.trim();
+    // `'new'::character varying`, `'0'::numeric(10,2)` — casts peeled one at a time.
+    for (let at = literal.lastIndexOf('::'); at > 0; at = literal.lastIndexOf('::')) {
+      const typeName = literal.slice(at + 2).trim().replace(/\([\d, ]*\)$/, '').trim();
+      if (!/^[a-z][a-z ]*$/i.test(typeName)) break;
+      literal = literal.slice(0, at).trim();
+    }
+    const isString = literal.length >= 2 && literal.startsWith("'") && literal.endsWith("'") && !literal.slice(1, -1).replaceAll("''", '').includes("'");
+    if (isString || /^null$/i.test(literal) || (/^[+\-.\d]+$/.test(literal) && Number.isFinite(Number(literal)))) return literal;
+    notes?.push(
+      `${column}: default '${value}' is ${(mapping?.sourceDialect ?? '').toUpperCase()} syntax — set it manually for ${(mapping?.targetDialect ?? '').toUpperCase()}`
+    );
+    return undefined;
+  }
+
   private renderColumn(c: ColumnSpec & { name: string }, dialect: SqlDialect, mapping?: SchemaMapping, warnings?: string[]): string {
     const translated = this.translateType(c.type, mapping);
     if (translated.warning) warnings?.push(`${c.name}: ${translated.warning}`);
@@ -474,11 +555,12 @@ export class SqlGeneratorModule {
     // collation (Postgres/MySQL/MariaDB/SQL Server/Oracle 12.2+), before DEFAULT/NOT
     // NULL. Dialects that never populate collation (DB2) simply never hit this.
     if (c.collation) def += dialect.columnCollateClause?.(c.collation) ?? ` COLLATE ${c.collation}`;
-    if (!dialect.nullableTypeWrapper) {
-      // Oracle requires DEFAULT before NOT NULL; the standard allows either order.
-      if (c.defaultValue) def += ` DEFAULT ${this.requalifyDefault(c.defaultValue, mapping)}`;
-      if (!c.nullable) def += ` NOT NULL`;
-    }
+    // Oracle requires DEFAULT before NOT NULL; the standard allows either order.
+    // A dialect that wraps nullability into the type (ClickHouse) still takes
+    // DEFAULT after it — gating both on the wrapper dropped every default there.
+    const defaultSql = this.defaultForTarget(c.name, c.defaultValue, mapping, warnings);
+    if (defaultSql) def += ` DEFAULT ${defaultSql}`;
+    if (!dialect.nullableTypeWrapper && !c.nullable) def += ` NOT NULL`;
     return def;
   }
 
@@ -492,6 +574,19 @@ export class SqlGeneratorModule {
       // is redundant and confusing. Skip the CONSTRAINT clause for that reserved name.
       const constraintName = pkName && pkName.toUpperCase() !== 'PRIMARY' ? `CONSTRAINT ${this.bareName(pkName)} ` : '';
       lines.push(`  ${constraintName}PRIMARY KEY (${pkCols.map((c) => this.ident(c)).join(', ')})`);
+    }
+
+    // A UNIQUE constraint on such a dialect too: SQLite backs it with an
+    // internal `sqlite_autoindex_<table>_<n>` index, which introspection
+    // reports and which `CREATE INDEX` refuses ("object name reserved for
+    // internal use") — so it is declared here, and the engine names its index
+    // the same way it did on the source.
+    if (this.constraintsOnlyInCreateTable()) {
+      for (const idx of table.indices ?? []) {
+        if (this.declaredInCreateTable(idx) && idx.columns.length > 0) {
+          lines.push(`  UNIQUE (${idx.columns.map((c) => this.ident(c)).join(', ')})`);
+        }
+      }
     }
 
     // A dialect that cannot ALTER a constraint in must declare it here or lose
@@ -622,10 +717,15 @@ export class SqlGeneratorModule {
     return `CREATE TYPE ${table.name} AS ${u.sourceType ?? 'VARCHAR(255)'} WITH COMPARISONS;`;
   }
 
-  generateObjectDdl(table: TableSchema, dialectStr = 'db2'): string {
+  /**
+   * CREATE DDL for one catalog object, in `dialectStr` — the engine the object
+   * was read from. Required: it used to default to Db2, so a MySQL table shown
+   * without one came out in Db2's dialect (and, once Db2 began quoting
+   * lowercase names, as `CREATE TABLE "orders"`, invalid on MySQL).
+   */
+  generateObjectDdl(table: TableSchema, dialectStr: string): string {
     const dialect = resolveDialect(dialectStr);
-    this.quoteIdentifier = dialect.quoteIdentifier ?? ansiQuoteIdentifier;
-    this.dialectName = dialectStr;
+    this.useDialect(dialect, dialectStr, { sourceDialect: dialectStr });
     if (table.objectType === 'SEQUENCE') return this.renderCreateSequence(table, dialect);
     if (table.objectType === 'TYPE') return this.renderCreateType(table, dialect);
     if (table.objectType !== 'TABLE' && table.objectType !== 'MQT') {
@@ -635,6 +735,7 @@ export class SqlGeneratorModule {
     let sql = this.renderCreateTable(table, dialect) + `\n`;
 
     for (const idx of table.indices) {
+      if (this.declaredInCreateTable(idx)) continue;
       sql += this.createIndexSql({ ...idx, name: this.bareName(idx.name) }, table.name, dialect) + `\n`;
     }
 
@@ -749,6 +850,7 @@ export class SqlGeneratorModule {
       statements.push(...seqOwned);
 
       for (const idx of source.indices) {
+        if (this.declaredInCreateTable(idx)) continue;
         // Index name must be bare — it's created in the (qualified) table's schema.
         // A schema-qualified index name is a syntax error in Postgres/MySQL/SQL Server.
         statements.push(this.createIndexSql({ ...idx, name: this.bareName(idx.name) }, name, dialect));
@@ -769,7 +871,7 @@ export class SqlGeneratorModule {
 
       for (const trg of source.triggers ?? []) {
         if (!trg.definition) continue;
-        const stmt = dialect.createTriggerStatement?.(trg, name) ?? null;
+        const stmt = dialect.createTriggerStatement?.({ ...trg, name: this.ident(trg.name) }, name) ?? null;
         // See renderCreateTable: an unterminated CREATE TRIGGER swallows the
         // next statement. The dialect hooks already end in `;`; this is a no-op
         // for them and supplies the terminator for a raw catalog definition.
@@ -936,7 +1038,7 @@ export class SqlGeneratorModule {
         for (const fk of obj.foreignKeyDiffs.filter((f) => f.status === 'REMOVED' || f.status === 'MODIFIED')) {
           if (this.preDropped.has(dependentKey(obj, 'FK', fk.name))) continue;
           if (fk.name) {
-            const fkName = this.bareName(fk.name);
+            const fkName = this.bareName(this.nativeFkName(obj, fk.name));
             statements.push(
               dialect.dropForeignKeyStatement?.(tableName, fkName) ??
               `ALTER TABLE ${tableName} DROP CONSTRAINT IF EXISTS ${fkName};`
@@ -950,12 +1052,29 @@ export class SqlGeneratorModule {
       // fail with "index does not exist". Doing it first also frees columns being retyped.
       // Non-destructive: keep target-only indexes (REMOVED); MODIFIED are still
       // dropped here and recreated below (that's a change, not a removal).
-      for (const idx of obj.indexDiffs.filter((i) => i.status === 'MODIFIED' || (i.status === 'REMOVED' && !mapping?.nonDestructive))) {
-        const dropIdx: IndexInfo | undefined = idx.target ? { ...idx.target, name: this.bareName(idx.name) } : undefined;
-        statements.push(
-          dialect.dropIndexStatement?.(this.bareName(idx.name), tableName, dropIdx) ??
-          `DROP INDEX ${this.qualify(idx.name, mapping)};`
+      const droppedIndexes = obj.indexDiffs.filter((i) => i.status === 'MODIFIED' || (i.status === 'REMOVED' && !mapping?.nonDestructive));
+      // MySQL family: an index a foreign key relies on is never dropped on its
+      // own (error 1553) — see `mysqlIndexPlan`. The FK itself is left alone.
+      const indexPlan = this.mysqlIndexPlan(obj, droppedIndexes, contextDiffs, mapping);
+      const dropIndexSql = (idx: (typeof droppedIndexes)[number]): string => {
+        // The target's own name, not compare's uppercased key: on an engine
+        // that folds case the key names a different index than a quoted
+        // lowercase one (Oracle/Db2 `"idx_orders"` vs IDX_ORDERS).
+        const native = idx.target?.name || idx.name;
+        const dropIdx: IndexInfo | undefined = idx.target ? { ...idx.target, name: this.bareName(native) } : undefined;
+        return (
+          dialect.dropIndexStatement?.(this.bareName(native), tableName, dropIdx) ??
+          `DROP INDEX ${this.qualify(native, mapping)};`
         );
+      };
+      for (const idx of droppedIndexes) {
+        const kept = indexPlan.kept.get(idx);
+        if (kept) {
+          statements.push(oneLineComment(`-- review: ${tableName}: index ${idx.target?.name || idx.name} is kept — ${kept}`));
+          continue;
+        }
+        if (indexPlan.inPlace.has(idx) || indexPlan.late.includes(idx)) continue;
+        statements.push(dropIndexSql(idx));
       }
 
       for (const col of obj.columnDiffs.filter((c) => c.status === 'ADDED')) {
@@ -977,11 +1096,13 @@ export class SqlGeneratorModule {
         // that already quotes is unaffected.
         let colDef = `${this.columnIdent(col)} ${addTypeSql}`;
         if (col.source.collation) colDef += dialect.columnCollateClause?.(col.source.collation) ?? ` COLLATE ${col.source.collation}`;
-        if (!dialect.nullableTypeWrapper) {
-          // Oracle requires DEFAULT before NOT NULL; the standard allows either order.
-          if (col.source.defaultValue) colDef += ` DEFAULT ${this.requalifyDefault(col.source.defaultValue, mapping)}`;
-          if (!col.source.nullable) colDef += ` NOT NULL`;
-        }
+        // Same order as renderColumn: DEFAULT before NOT NULL, and DEFAULT also
+        // after a nullability-wrapped type (ClickHouse).
+        const defaultNotes: string[] = [];
+        const defaultSql = this.defaultForTarget(col.source.name ?? col.name, col.source.defaultValue, mapping, defaultNotes);
+        for (const note of defaultNotes) statements.push(oneLineComment(`-- review: ${note}`));
+        if (defaultSql) colDef += ` DEFAULT ${defaultSql}`;
+        if (!dialect.nullableTypeWrapper && !col.source.nullable) colDef += ` NOT NULL`;
         statements.push(dialect.addColumnStatement(tableName, colDef));
         // Let the dialect clean up after its own workaround (DB2's implicit
         // `WITH DEFAULT`), or the migration never converges.
@@ -1007,14 +1128,16 @@ export class SqlGeneratorModule {
         const colSpec = this.isCrossDialect(mapping)
           ? { ...col.source, type: translated.sql, defaultValue: undefined, collation: undefined }
           : { ...col.source, type: translated.sql };
-        statements.push(...dialect.modifyColumnStatements(tableName, this.columnIdent(col), colSpec, col.target?.nullable));
-
         // The compare flags a column as MODIFIED when only its DEFAULT differs, but
-        // the type/nullability statements above don't carry the default — apply it
-        // explicitly so the migration actually converges.
+        // the type/nullability statements don't carry the default — it is applied
+        // explicitly below so the migration actually converges.
         const srcDef = col.source.defaultValue;
         const tgtDef = col.target?.defaultValue;
-        if ((srcDef ?? '') !== (tgtDef ?? '')) {
+        const defaultDiffers = (srcDef ?? '') !== (tgtDef ?? '');
+        const defaultWillBeSet = defaultDiffers && !(this.isCrossDialect(mapping) && srcDef);
+        statements.push(...dialect.modifyColumnStatements(tableName, this.columnIdent(col), colSpec, col.target?.nullable, { defaultWillBeSet }));
+
+        if (defaultDiffers) {
           if (this.isCrossDialect(mapping) && srcDef) {
             // A default expression is source-dialect SQL; don't risk emitting it
             // verbatim into another dialect — flag it for review instead.
@@ -1073,7 +1196,7 @@ export class SqlGeneratorModule {
             // CONSTRAINT PRIMARY PRIMARY KEY is invalid syntax. Skip the CONSTRAINT
             // clause for that reserved name (mirrors renderCreateTable's guard).
             const constraint = pkName && pkName.toUpperCase() !== 'PRIMARY' ? `CONSTRAINT ${this.bareName(pkName)} ` : '';
-            statements.push(`ALTER TABLE ${tableName} ADD ${constraint}PRIMARY KEY (${srcPk.join(', ')});`);
+            statements.push(`ALTER TABLE ${tableName} ADD ${constraint}PRIMARY KEY (${srcPk.map((c) => this.ident(c)).join(', ')});`);
           }
         }
       }
@@ -1084,7 +1207,7 @@ export class SqlGeneratorModule {
 
       for (const idx of obj.indexDiffs.filter((i) => i.status === 'ADDED' || i.status === 'MODIFIED')) {
         const srcIdx = idx.source;
-        if (!srcIdx) continue;
+        if (!srcIdx || indexPlan.kept.has(idx)) continue;
         // Bare index name (its schema follows the qualified table) — a qualified
         // index name is a syntax error in Postgres/MySQL/SQL Server.
         //
@@ -1095,8 +1218,33 @@ export class SqlGeneratorModule {
         // name is the identifier; the key is only the fallback for a source
         // that somehow carries none.
         const indexName = this.bareName(srcIdx.name || idx.name);
+        if (indexPlan.inPlace.has(idx)) {
+          const cols = srcIdx.columns.map((c) => this.ident(c)).join(', ');
+          const oldName = this.bareName(idx.target?.name || idx.name);
+          const add = `ADD${srcIdx.unique ? ' UNIQUE' : ''} INDEX ${indexName} (${cols})`;
+          if (this.dialectName.toLowerCase() === 'tidb') {
+            // TiDB checks the FK after each part of a multi-change ALTER, so the
+            // one-statement form still fails with 1553 there (checked live). A
+            // temporary copy of the old index carries the FK across instead.
+            const temp = this.ident(`${bareObjectName(idx.target?.name || idx.name).slice(0, 52)}_fox_tmp`);
+            const oldCols = (idx.target?.columns ?? []).map((c) => this.ident(c)).join(', ');
+            statements.push(
+              `ALTER TABLE ${tableName} ADD INDEX ${temp} (${oldCols});`,
+              `ALTER TABLE ${tableName} DROP INDEX ${oldName};`,
+              `ALTER TABLE ${tableName} ${add};`,
+              `ALTER TABLE ${tableName} DROP INDEX ${temp};`
+            );
+          } else {
+            // MySQL and MariaDB check the FK against the finished index set,
+            // so one ALTER keeps it satisfied throughout.
+            statements.push(`ALTER TABLE ${tableName} DROP INDEX ${oldName}, ${add};`);
+          }
+          continue;
+        }
         statements.push(this.createIndexSql({ ...srcIdx, name: indexName }, tableName, dialect));
       }
+      // Dropped only now that the index replacing it for an FK exists.
+      for (const idx of indexPlan.late) statements.push(dropIndexSql(idx));
 
       // Add new / recreate modified FK constraints (after all column changes are done).
       for (const fk of obj.foreignKeyDiffs.filter((f) => f.status === 'ADDED' || f.status === 'MODIFIED')) {
@@ -1128,7 +1276,7 @@ export class SqlGeneratorModule {
       }
       for (const trg of (obj.triggerDiffs ?? []).filter((t) => t.status === 'ADDED' || t.status === 'MODIFIED')) {
         if (!trg.source?.definition) continue;
-        const trgSpec = { name: trg.source.name, timing: trg.source.timing, event: trg.source.event, definition: trg.source.definition };
+        const trgSpec = { name: this.ident(trg.source.name), timing: trg.source.timing, event: trg.source.event, definition: trg.source.definition };
         const stmt = dialect.createTriggerStatement?.(trgSpec, tableName) ?? null;
         statements.push(stmt ? this.ensureSemicolon(stmt) : this.definitionStatement(trg.source.definition));
       }
@@ -1165,12 +1313,26 @@ export class SqlGeneratorModule {
       // SQL Server rejects it outright ("Argument 'AS' cannot be used"), and
       // Oracle/DB2/MariaDB have no such clause either — gate behind the flag.
       if (s.dataType && dialect.alterSequenceAsType) alter += ` AS ${s.dataType}`;
-      // Re-align the sequence's next value. The CREATE path uses START WITH; ALTER uses
-      // RESTART WITH (SQL Server/Postgres/DB2/MariaDB). Oracle's syntax differs and older
-      // versions can't restart, so it opts out via the hook — without this clause a
-      // start-value difference (e.g. 1 vs 1000) never converges after a deploy.
-      if (s.start !== undefined) {
-        alter += dialect.alterSequenceRestart?.(s.start) ?? ` RESTART WITH ${s.start}`;
+      // A START difference changes the *declared* start only. It used to emit
+      // RESTART WITH, which also moves the live sequence back — a sequence
+      // that had handed out 5000 went back to 1 and the next INSERT hit a
+      // duplicate key — and was emitted whenever a start was known, so even an
+      // INCREMENT-only change reset it. PostgreSQL, CockroachDB and MariaDB
+      // take `START WITH n` in ALTER SEQUENCE without touching the current
+      // value. SQL Server, Db2 and Oracle have no such clause (only RESTART,
+      // or ORA-02283), so they answer '' through the hook and get a review
+      // note instead: resetting a live sequence is the user's call.
+      const targetStart = obj.targetTable?.sequence?.start;
+      if (s.start !== undefined && String(s.start) !== String(targetStart ?? '')) {
+        const clause = dialect.alterSequenceRestart?.(s.start) ?? ` START WITH ${s.start}`;
+        if (clause) {
+          alter += clause;
+        } else {
+          statements.push(oneLineComment(
+            `-- review: ${tableName}: the source sequence declares START WITH ${s.start} (target: ${targetStart ?? 'unknown'}); ` +
+              `this engine can only change it by resetting the live sequence, so that is left to you`
+          ));
+        }
       }
       if (s.increment !== undefined) alter += ` INCREMENT BY ${s.increment}`;
       if (s.minValue !== undefined) alter += ` MINVALUE ${s.minValue}`;
@@ -1243,6 +1405,88 @@ export class SqlGeneratorModule {
     }
 
     return statements;
+  }
+
+  /** A foreign key's name as the catalog spells it — `fkName` is compare's uppercased key. */
+  private nativeFkName(table: TableDiff, fkName: string): string {
+    const key = fkName.toUpperCase();
+    return table.targetTable?.foreignKeys?.find((f) => f.name?.toUpperCase() === key)?.name ?? fkName;
+  }
+
+  /**
+   * How the MySQL family drops the indexes in `droppedIndexes` without
+   * breaking a foreign key.
+   *
+   * MySQL, MariaDB and TiDB need an index starting with an FK's columns on the
+   * child table, and with its referenced columns on the parent (the PK
+   * counts). `DROP INDEX` on the only such index fails with error 1553 — after
+   * every statement before it had committed. Dropping and re-adding the FK
+   * instead loses what the catalog read does not carry (ON DELETE / ON UPDATE,
+   * the parent's schema), so the FK is never touched:
+   *
+   * - `inPlace`: a MODIFIED index becomes one `ALTER TABLE … DROP INDEX x, ADD
+   *   INDEX x (…)`; the engine checks the finished index set. Not used when one
+   *   of its columns is being dropped (the index can vanish with the column).
+   * - `late`: a REMOVED index an FK relies on, when an index created in this
+   *   plan takes over — dropped after the creates instead of before.
+   * - `kept`: an index whose loss would leave an FK with no index at all.
+   *   It stays, with a review note; dropping it is a decision about the FK.
+   */
+  private mysqlIndexPlan(
+    obj: TableDiff,
+    droppedIndexes: TableDiff['indexDiffs'],
+    contextDiffs: TableDiff[],
+    mapping?: SchemaMapping
+  ): { inPlace: Set<TableDiff['indexDiffs'][number]>; late: TableDiff['indexDiffs']; kept: Map<TableDiff['indexDiffs'][number], string> } {
+    const plan = { inPlace: new Set<TableDiff['indexDiffs'][number]>(), late: [] as TableDiff['indexDiffs'], kept: new Map<TableDiff['indexDiffs'][number], string>() };
+    const target = obj.targetTable;
+    if (!target || droppedIndexes.length === 0 || dialectFamily(this.dialectName) !== 'mysql') return plan;
+    const upper = (names: string[] | undefined) => (names ?? []).map((n) => n.toUpperCase());
+    const startsWith = (indexCols: string[], cols: string[]) =>
+      cols.length > 0 && cols.length <= indexCols.length && cols.every((c, i) => c === indexCols[i]);
+
+    // What the table must keep covered: its own surviving FKs, and the
+    // referenced columns of every surviving FK elsewhere that points at it.
+    const key = compareKey(obj.tableName);
+    const handled = (d: TableDiff, name: string) =>
+      d.foreignKeyDiffs.some((f) => f.name.toUpperCase() === name.toUpperCase()
+        && (f.status === 'MODIFIED' || (f.status === 'REMOVED' && !mapping?.nonDestructive)));
+    const needs: Array<{ cols: string[]; label: string }> = [];
+    for (const fk of target.foreignKeys ?? []) {
+      if (fk.name && !handled(obj, fk.name)) needs.push({ cols: upper(fk.columns), label: `foreign key ${fk.name} uses it` });
+    }
+    for (const d of contextDiffs.length ? contextDiffs : [obj]) {
+      if (d.objectType !== 'TABLE' || (d.status === 'REMOVED' && !mapping?.nonDestructive)) continue;
+      for (const fk of d.targetTable?.foreignKeys ?? []) {
+        if (!fk.name || compareKey(fk.referencedTable) !== key || handled(d, fk.name)) continue;
+        needs.push({ cols: upper(fk.referencedColumns), label: `foreign key ${fk.name} on ${bareObjectName(d.targetTable?.name ?? d.tableName)} references it` });
+      }
+    }
+
+    const droppedNames = new Set(droppedIndexes.flatMap((i) => upper([i.name, i.target?.name ?? i.name])));
+    const pk = upper(this.primaryKeyColumns(obj.sourceTable ?? target));
+    const surviving = [pk, ...(target.indices ?? []).filter((i) => !droppedNames.has(i.name.toUpperCase())).map((i) => upper(i.columns))];
+    const created = obj.indexDiffs
+      .filter((i) => (i.status === 'ADDED' || i.status === 'MODIFIED') && i.source)
+      .map((i) => upper(i.source!.columns));
+    const finished = [...surviving, ...created];
+    const removedColumns = new Set(
+      mapping?.nonDestructive ? [] : obj.columnDiffs.filter((c) => c.status === 'REMOVED').map((c) => c.name.toUpperCase())
+    );
+
+    for (const idx of droppedIndexes) {
+      const current = upper(idx.target?.columns);
+      const reliedOn = needs.filter((n) => startsWith(current, n.cols) && !surviving.some((c) => startsWith(c, n.cols)));
+      const orphaned = reliedOn.find((n) => !finished.some((c) => startsWith(c, n.cols)));
+      if (orphaned) {
+        plan.kept.set(idx, `${orphaned.label} and no other index would cover it (error 1553); drop the foreign key first if the index should go`);
+      } else if (idx.status === 'MODIFIED' && !current.some((c) => removedColumns.has(c))) {
+        plan.inPlace.add(idx);
+      } else if (idx.status === 'REMOVED' && reliedOn.length > 0) {
+        plan.late.push(idx);
+      }
+    }
+    return plan;
   }
 
   /**
@@ -1413,7 +1657,7 @@ export class SqlGeneratorModule {
           const id = dependentKey(child, 'FK', fk.name);
           if (this.preDropped.has(id)) continue;
           this.preDropped.add(id);
-          const fkName = this.bareName(fk.name);
+          const fkName = this.bareName(this.nativeFkName(child, fk.name));
           statements.push(
             dialect.dropForeignKeyStatement?.(childTable, fkName) ??
               `ALTER TABLE ${childTable} DROP CONSTRAINT IF EXISTS ${fkName};`
@@ -1494,8 +1738,7 @@ export class SqlGeneratorModule {
     // why, in the place the reader is already looking.
     if (this.migrationRefusal(dialectStr)) return [];
     const dialect = resolveDialect(dialectStr);
-    this.quoteIdentifier = dialect.quoteIdentifier ?? ansiQuoteIdentifier;
-    this.dialectName = dialectStr;
+    this.useDialect(dialect, dialectStr, mapping);
     // Pin the target dialect into the mapping so the render helpers can detect a
     // cross-dialect migration and translate column types accordingly.
     const m: SchemaMapping = { ...mapping, targetDialect: mapping?.targetDialect ?? dialectStr };

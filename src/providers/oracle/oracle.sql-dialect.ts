@@ -109,8 +109,9 @@ export const oracleSqlDialect: SqlDialect = {
   // whose default calls the sequence (ORA-02289) and the views over it.
   unspacedSequenceNoKeywords: true,
 
-  // Oracle can't RESTART a sequence portably (RESTART START WITH is 18c+; older has no
-  // equivalent), so skip the clause rather than emit invalid SQL.
+  // Oracle cannot change a sequence's START WITH in ALTER SEQUENCE (ORA-02283),
+  // and `RESTART START WITH` (18c+) moves the live value too. '' makes the
+  // generator emit a review note instead of either.
   alterSequenceRestart(): string {
     return '';
   },
@@ -228,5 +229,10 @@ export const oracleSqlDialect: SqlDialect = {
 
   ...types,
   // Bare TIMESTAMP ≡ TIMESTAMP(6). Catalogs sometimes omit DATA_SCALE.
-  parseType: (raw: string) => withDefaultTemporalFsp(types.parseType(raw), 6),
+  // `VARCHAR2(50 CHAR)` / `(10 BYTE)`: the provider writes CHAR semantics out,
+  // and the length qualifier hid the length from the tokenizer.
+  parseType: (raw: string) => {
+    const unqualified = raw.replace(/\(\s*(\d+)\s+(?:CHAR|BYTE)\s*\)/i, '($1)');
+    return { ...withDefaultTemporalFsp(types.parseType(unqualified), 6), raw };
+  },
 };
