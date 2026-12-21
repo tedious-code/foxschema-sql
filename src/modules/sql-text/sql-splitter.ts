@@ -25,10 +25,10 @@ import { canonicalForms, canonicalSql, rememberRead, sqlReadingsFor } from './sq
 import { readsAsTsqlBatch, tsqlBatchStatements } from './tsql-batch.js';
 import { sideEffectCall } from './side-effects.js';
 
-export type StatementKind = 'sql' | 'js' | 'ts' | 'node' | 'nodets';
+export type StatementKind = 'sql' | 'js' | 'ts' | 'node' | 'nodets' | 'py';
 
-/** Browser-executed fences (`-- @js` / `-- @ts`). Also the wire `kind` for Node cells. */
-export type BrowserCodeCellKind = 'js' | 'ts';
+/** Browser-executed fences (`-- @js` / `-- @ts` / `-- @py`). */
+export type BrowserCodeCellKind = 'js' | 'ts' | 'py';
 
 /** Server-executed fences (`-- @node` / `-- @nodets`). */
 export type NodeCodeCellKind = 'node' | 'nodets';
@@ -39,7 +39,7 @@ export type CodeCellKind = BrowserCodeCellKind | NodeCodeCellKind;
 export type TsCodeCellKind = Extract<CodeCellKind, 'ts' | 'nodets'>;
 
 export function isCodeCellKind(kind: StatementKind | undefined): kind is CodeCellKind {
-  return kind === 'js' || kind === 'ts' || kind === 'node' || kind === 'nodets';
+  return kind === 'js' || kind === 'ts' || kind === 'node' || kind === 'nodets' || kind === 'py';
 }
 
 /** True when the fence runs on the FoxSchema Node backend. */
@@ -47,13 +47,21 @@ export function isNodeCodeCellKind(kind: CodeCellKind | undefined): kind is Node
   return kind === 'node' || kind === 'nodets';
 }
 
+/** True when the fence runs in the browser Pyodide Python worker. */
+export function isPythonCodeCellKind(kind: CodeCellKind | undefined): kind is 'py' {
+  return kind === 'py';
+}
+
 /** True when the cell body should be TypeScript-transpiled before run. */
 export function codeCellNeedsTs(kind: CodeCellKind | undefined): kind is TsCodeCellKind {
   return kind === 'ts' || kind === 'nodets';
 }
 
+/** Wire `kind` accepted by `POST /api/sql/code-cell` (Node server cells only). */
+export type NodeCodeCellWireKind = 'js' | 'ts';
+
 /** Map a Node fence kind to the POST /sql/code-cell wire `kind` (`js` | `ts`). */
-export function nodeCodeCellWireKind(kind: NodeCodeCellKind): BrowserCodeCellKind {
+export function nodeCodeCellWireKind(kind: NodeCodeCellKind): NodeCodeCellWireKind {
   return codeCellNeedsTs(kind) ? 'ts' : 'js';
 }
 
@@ -118,7 +126,7 @@ const WRITE_KEYWORDS = new Set([
 const DOLLAR_TAG_RE = /^\$([A-Za-z_][A-Za-z0-9_]*)?\$/;
 
 const FENCE_START_RE =
-  /^[ \t]*--[ \t]*@(node-typescript|node-ts|nodets|node|javascript|typescript|js|ts)[ \t]*\r?$/i;
+  /^[ \t]*--[ \t]*@(node-typescript|node-ts|nodets|node|javascript|typescript|python|js|ts|py)[ \t]*\r?$/i;
 const FENCE_END_RE = /^[ \t]*--[ \t]*@end[ \t]*\r?$/i;
 
 function kindFromFenceTag(tag: string): CodeCellKind {
@@ -126,6 +134,7 @@ function kindFromFenceTag(tag: string): CodeCellKind {
   if (t === 'nodets' || t === 'node-ts' || t === 'node-typescript') return 'nodets';
   if (t === 'node') return 'node';
   if (t === 'ts' || t === 'typescript') return 'ts';
+  if (t === 'py' || t === 'python') return 'py';
   return 'js';
 }
 
@@ -842,7 +851,7 @@ export function checkStatement(
     // decrement in JS). This covers `-- @set` directives too — they are
     // full-line `--` comments, so no separate pass is needed.
     const body = stripFullLineSqlComments(cell?.body ?? '');
-    if (body.trim() && !codeCellHasReturn(body)) {
+    if (!isPythonCodeCellKind(kind) && body.trim() && !codeCellHasReturn(body)) {
       reasons.push('Code cell must include a return statement');
     }
     return { level: reasons.length ? 'warn' : 'ok', reasons };
