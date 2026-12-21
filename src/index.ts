@@ -96,6 +96,7 @@ export {
   stripFullLineSqlComments,
   isCodeCellKind,
   isNodeCodeCellKind,
+  isPythonCodeCellKind,
   codeCellNeedsTs,
   nodeCodeCellWireKind,
 } from './modules/sql-text/sql-splitter.js';
@@ -107,6 +108,7 @@ export type {
   CodeCellKind,
   BrowserCodeCellKind,
   NodeCodeCellKind,
+  NodeCodeCellWireKind,
   TsCodeCellKind,
   CodeFenceRange,
   MultiTableWriteWarning,
