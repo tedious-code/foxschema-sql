@@ -58,6 +58,7 @@ MigrationStep
 MigrationStepRef
 MultiTableWriteWarning
 NodeCodeCellKind
+NodeCodeCellWireKind
 ObjectTypeReadiness
 PASSWORD_PLACEHOLDER
 PROVIDER_SETTINGS
@@ -153,6 +154,7 @@ isKnownEngine
 isMutatingDmlStatement
 isNodeCodeCellKind
 isPageableStatement
+isPythonCodeCellKind
 isSqlQuery
 isSubsetDialect
 isTransactionControl
