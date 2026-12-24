@@ -183,6 +183,9 @@ export {
 export type { FkRow } from './cores/schema-to-tables.js';
 
 export { splitTopLevel } from './modules/sql-text/split-top-level.js';
+// The one SQL lexer, for features that read stored definitions (Drop Column).
+export { sqlTokens, isTrivia, type SqlToken, type SqlTokenOptions } from './modules/sql-text/sql-tokens.js';
+export { sqlReadingsFor } from './modules/sql-text/sql-readings.js';
 
 export { nonSecretFingerprint } from './cores/fingerprint.js';
 export { errorMessage } from './cores/error-message.js';

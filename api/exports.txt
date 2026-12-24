@@ -87,6 +87,8 @@ SqlPlaceholderStyle
 SqlQuery
 SqlStatementCategory
 SqlTag
+SqlToken
+SqlTokenOptions
 StatementKind
 StatementStatus
 SubsetColumnEq
@@ -158,6 +160,7 @@ isPythonCodeCellKind
 isSqlQuery
 isSubsetDialect
 isTransactionControl
+isTrivia
 isTsqlDialect
 isWriteStatement
 makeSqlQuery
@@ -196,10 +199,12 @@ scrubSecrets
 splitSqlStatements
 splitTopLevel
 sqlLiteral
+sqlReadingsFor
 sqlStatementCategories
 sqlStatementCategory
 sqlStatementCount
 sqlTag
+sqlTokens
 statementCommitsImplicitly
 statementVerb
 statementsSentByAnyReading
