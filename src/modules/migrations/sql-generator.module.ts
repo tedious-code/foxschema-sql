@@ -3,6 +3,7 @@ import { type TableSchema, type DbObjectType } from '../../interfaces/index.js';
 import type { IndexInfo } from '../../interfaces/index.js';
 import type { SqlDialect, ColumnSpec } from '../dialect/sql-dialect.interface.js';
 import { resolveDialect, tryResolveDialect } from '../dialect/registry.js';
+import { booleanDefault } from '../dialect/boolean-default.js';
 import { portableCollation } from '../dialect/collation.js';
 import { dialectSupportsFk, type FkFeatureSupport } from '../dialect/fk-support.js';
 import { bareObjectName, compareKey } from '../schema-diff/compare-key.js';
@@ -522,10 +523,25 @@ export class SqlGeneratorModule {
    * (`nextval('orders_id_seq'::regclass)`, `getdate()`, `now()`): emitting it
    * failed the CREATE for every serial table going to ClickHouse, so it is a
    * review note instead, as the MODIFY path already did.
+   *
+   * A boolean's default is written the way the target's type wants it: `true`
+   * for a real boolean, 1 where booleans are numbers. PostgreSQL refuses
+   * `boolean DEFAULT 1`, and SQL Server `bit DEFAULT true`.
    */
-  private defaultForTarget(column: string, value: string | undefined, mapping: SchemaMapping | undefined, notes?: string[]): string | undefined {
+  private defaultForTarget(
+    column: string,
+    value: string | undefined,
+    types: { source: string; target: string },
+    mapping: SchemaMapping | undefined,
+    notes?: string[]
+  ): string | undefined {
     if (!value) return undefined;
     if (!this.isCrossDialect(mapping)) return this.requalifyDefault(value, mapping);
+    const targetIsBoolean = /^bool/i.test(types.target);
+    if (targetIsBoolean || resolveDialect(mapping!.sourceDialect!).parseType(types.source).base === 'boolean') {
+      const flag = booleanDefault(value);
+      if (flag !== undefined) return targetIsBoolean ? String(flag) : flag ? '1' : '0';
+    }
     let literal = value.trim();
     // `'new'::character varying`, `'0'::numeric(10,2)` — casts peeled one at a time.
     for (let at = literal.lastIndexOf('::'); at > 0; at = literal.lastIndexOf('::')) {
@@ -560,7 +576,7 @@ export class SqlGeneratorModule {
     // Oracle requires DEFAULT before NOT NULL; the standard allows either order.
     // A dialect that wraps nullability into the type (ClickHouse) still takes
     // DEFAULT after it — gating both on the wrapper dropped every default there.
-    const defaultSql = this.defaultForTarget(c.name, c.defaultValue, mapping, warnings);
+    const defaultSql = this.defaultForTarget(c.name, c.defaultValue, { source: c.type, target: translated.sql }, mapping, warnings);
     if (defaultSql) def += ` DEFAULT ${defaultSql}`;
     if (!dialect.nullableTypeWrapper && !c.nullable) def += ` NOT NULL`;
     return def;
@@ -593,6 +609,8 @@ export class SqlGeneratorModule {
 
     // A dialect that cannot ALTER a constraint in must declare it here or lose
     // it: for SQLite the CREATE TABLE is the only chance the FK ever gets.
+    // Only SQLite does this, and it refuses a schema in REFERENCES (`main.x` is
+    // a syntax error): the parent is always in the same database.
     const fk = this.fkSupport();
     if (!fk.alterAdd && fk.createInline) {
       for (const key of table.foreignKeys ?? []) {
@@ -601,7 +619,7 @@ export class SqlGeneratorModule {
         if (cols.length === 0 || parent.length !== cols.length) continue;
         const named = key.name ? `CONSTRAINT ${this.bareName(key.name)} ` : '';
         lines.push(
-          `  ${named}FOREIGN KEY (${cols.join(', ')}) REFERENCES ${this.qualify(key.referencedTable, mapping)} (${parent.join(', ')})`
+          `  ${named}FOREIGN KEY (${cols.join(', ')}) REFERENCES ${this.bareName(key.referencedTable)} (${parent.join(', ')})`
         );
       }
     }
@@ -1103,7 +1121,7 @@ export class SqlGeneratorModule {
         // Same order as renderColumn: DEFAULT before NOT NULL, and DEFAULT also
         // after a nullability-wrapped type (ClickHouse).
         const defaultNotes: string[] = [];
-        const defaultSql = this.defaultForTarget(col.source.name ?? col.name, col.source.defaultValue, mapping, defaultNotes);
+        const defaultSql = this.defaultForTarget(col.source.name ?? col.name, col.source.defaultValue, { source: col.source.type, target: translated.sql }, mapping, defaultNotes);
         for (const note of defaultNotes) statements.push(oneLineComment(`-- review: ${note}`));
         if (defaultSql) colDef += ` DEFAULT ${defaultSql}`;
         if (!dialect.nullableTypeWrapper && !col.source.nullable) colDef += ` NOT NULL`;
