@@ -359,6 +359,9 @@ export interface SqlDialect {
   dropTableStatement?(name: string, version?: string): string;
   /** Version-safe DROP VIEW statement. */
   dropViewStatement?(name: string, version?: string): string;
+  /** DROP ROLE where the engine has no `IF EXISTS` form of it. */
+  dropRoleStatement?(role: string): string;
+
   /** Version-safe DROP SEQUENCE statement. */
   dropSequenceStatement?(name: string, version?: string): string;
   /** Version-safe DROP FUNCTION statement (no parameter signature — use for dialects where name alone identifies the routine). */

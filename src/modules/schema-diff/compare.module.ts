@@ -3,6 +3,7 @@ import { type TableSchema, type ColumnInfo, type IndexInfo, type ForeignKeyInfo,
 import type { SqlDialect } from '../dialect/sql-dialect.interface.js';
 import { resolveDialect } from '../dialect/registry.js';
 import { canonicalEquals } from '../dialect/type-mapping.js';
+import { portableCollation } from '../dialect/collation.js';
 import { compareKey } from './compare-key.js';
 import { normalizeDefinitionText, stripSchemaQualifiers } from './definition-text.js';
 
@@ -10,6 +11,7 @@ export class CompareModule {
   /** When set (and the dialects differ), columns are compared by canonical type. */
   private sourceDialect: SqlDialect | null = null;
   private targetDialect: SqlDialect | null = null;
+  private dialectNames: { source?: string; target?: string } = {};
   /**
    * The source/target schema names (e.g. demo_a, demo_b). Their qualifiers are
    * stripped from definitions and defaults so that a routine/trigger/default which is
@@ -55,6 +57,13 @@ export class CompareModule {
     // Both sides are normalized with both schema names stripped, so a definition that
     // references demo_a.* (source) matches its migrated demo_b.* (target) counterpart.
     this.compareSchemas = [schemas?.source, schemas?.target].filter((s): s is string => !!s);
+    this.dialectNames = { source: src, target: tgt };
+    // Roles belong to the whole database, and only some engines list them, so
+    // between engines every one read as added or dropped by the migration.
+    if (crossDialect) {
+      sourceSchemas = sourceSchemas.filter((t) => t.objectType !== 'ROLE');
+      targetSchemas = targetSchemas.filter((t) => t.objectType !== 'ROLE');
+    }
 
     const sourceMap = new Map<string, TableSchema>(sourceSchemas.map((t) => [this.key(t.name), t]));
     const targetMap = new Map<string, TableSchema>(targetSchemas.map((t) => [this.key(t.name), t]));
@@ -237,6 +246,10 @@ export class CompareModule {
    * treated as non-cross-dialect, e.g. MySQL/MariaDB, SQL Server/Azure SQL).
    */
   private collationChanged(source?: string, target?: string): boolean {
+    const { source: from, target: to } = this.dialectNames;
+    // Set, but the other engine has no such name: nothing to compare it with.
+    if (source && !portableCollation(source, from, to)) return false;
+    if (target && !portableCollation(target, to, from)) return false;
     if (this.sourceDialect && this.targetDialect) return false;
     return (source ?? '').trim().toUpperCase() !== (target ?? '').trim().toUpperCase();
   }

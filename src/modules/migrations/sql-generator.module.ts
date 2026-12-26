@@ -3,6 +3,7 @@ import { type TableSchema, type DbObjectType } from '../../interfaces/index.js';
 import type { IndexInfo } from '../../interfaces/index.js';
 import type { SqlDialect, ColumnSpec } from '../dialect/sql-dialect.interface.js';
 import { resolveDialect, tryResolveDialect } from '../dialect/registry.js';
+import { portableCollation } from '../dialect/collation.js';
 import { dialectSupportsFk, type FkFeatureSupport } from '../dialect/fk-support.js';
 import { bareObjectName, compareKey } from '../schema-diff/compare-key.js';
 import { escapeRegExp } from '../../cores/escape-regexp.js';
@@ -554,7 +555,8 @@ export class SqlGeneratorModule {
     // COLLATE goes right after the type on every dialect that supports a per-column
     // collation (Postgres/MySQL/MariaDB/SQL Server/Oracle 12.2+), before DEFAULT/NOT
     // NULL. Dialects that never populate collation (DB2) simply never hit this.
-    if (c.collation) def += dialect.columnCollateClause?.(c.collation) ?? ` COLLATE ${c.collation}`;
+    const collation = portableCollation(c.collation, mapping?.sourceDialect, mapping?.targetDialect);
+    if (collation) def += dialect.columnCollateClause?.(collation) ?? ` COLLATE ${collation}`;
     // Oracle requires DEFAULT before NOT NULL; the standard allows either order.
     // A dialect that wraps nullability into the type (ClickHouse) still takes
     // DEFAULT after it — gating both on the wrapper dropped every default there.
@@ -798,7 +800,8 @@ export class SqlGeneratorModule {
     } else if (obj.objectType === 'TYPE') {
       statements.push(dialect?.dropTypeStatement?.(name, obj.targetTable, true) ?? `DROP TYPE IF EXISTS ${name};`);
     } else if (obj.objectType === 'ROLE') {
-      statements.push(`DROP ROLE IF EXISTS ${this.bareName(obj.tableName)};`);
+      const role = this.bareName(obj.tableName);
+      statements.push(dialect?.dropRoleStatement?.(role) ?? `DROP ROLE IF EXISTS ${role};`);
     }
     return statements;
   }
@@ -1095,7 +1098,8 @@ export class SqlGeneratorModule {
         // fixes ADD COLUMN on all 14 at once. `ident` is idempotent, so a hook
         // that already quotes is unaffected.
         let colDef = `${this.columnIdent(col)} ${addTypeSql}`;
-        if (col.source.collation) colDef += dialect.columnCollateClause?.(col.source.collation) ?? ` COLLATE ${col.source.collation}`;
+        const collation = portableCollation(col.source.collation, mapping?.sourceDialect, mapping?.targetDialect);
+        if (collation) colDef += dialect.columnCollateClause?.(collation) ?? ` COLLATE ${collation}`;
         // Same order as renderColumn: DEFAULT before NOT NULL, and DEFAULT also
         // after a nullability-wrapped type (ClickHouse).
         const defaultNotes: string[] = [];
@@ -1127,7 +1131,7 @@ export class SqlGeneratorModule {
         // CompareModule.collationChanged), so there's nothing to flag here.
         const colSpec = this.isCrossDialect(mapping)
           ? { ...col.source, type: translated.sql, defaultValue: undefined, collation: undefined }
-          : { ...col.source, type: translated.sql };
+          : { ...col.source, type: translated.sql, collation: portableCollation(col.source.collation, mapping?.sourceDialect, mapping?.targetDialect) };
         // The compare flags a column as MODIFIED when only its DEFAULT differs, but
         // the type/nullability statements don't carry the default — it is applied
         // explicitly below so the migration actually converges.

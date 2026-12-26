@@ -26,6 +26,7 @@ Each dialect lives in `providers/<name>/<name>.sql-dialect.ts`.
 | `addPrimaryKeyStatements` | `ALTER TABLE t ADD [CONSTRAINT] PRIMARY KEY (cols)` | engine cannot ADD PRIMARY KEY (ClickHouse: `-- review:` recreate) |
 | `engineChangeStatements` | none | ENGINE / ORDER BY changed and cannot ALTER in place (ClickHouse) |
 | `quoteIdentifier` | ANSI `"name"`, embedded `"` doubled | engine uses another wrapper — MySQL/MariaDB/TiDB backticks, SQL Server/Azure brackets |
+| `dropRoleStatement` | `DROP ROLE IF EXISTS role;` | engine has no `IF EXISTS` form — Db2 |
 | `roleMemberStatement` | `GRANT role TO member;` / `REVOKE role FROM member;` | engine does not take the standard form — Db2 names the member kind, SQL Server uses `ALTER ROLE … ADD MEMBER` |
 | `createTypeStatement` | DB2-style `CREATE TYPE … AS (…) MODE DB2SQL` / `AS base WITH COMPARISONS` | engine has its own type syntax (PostgreSQL ENUM / composite / DOMAIN, SQL Server alias) |
 | `dropTypeStatement` | `DROP TYPE [IF EXISTS] name;` | engine drops some kinds with another statement (PostgreSQL `DROP DOMAIN`) |
@@ -141,6 +142,19 @@ Each dialect lives in `providers/<name>/<name>.sql-dialect.ts`.
   `[…]` form. On MySQL/MariaDB/TiDB only the text outside string literals is
   rewritten (`'…'` and `"…"` are data there); elsewhere literals are rewritten too,
   because PostgreSQL writes a sequence reference as `'demo_a.seq'::regclass`.
+
+### Between engines
+
+- **Collation names stay in their engine** (`portableCollation`). Another family
+  gets none; MySQL and MariaDB keep a name unless only one of them has it
+  (`_0900_`, `uca1400`), and such a name is no difference either.
+- **Roles are compared only within one engine.** They belong to the whole
+  database, and only the Db2 provider lists them with a schema.
+- **SQL Server renders text as NCHAR / NVARCHAR.** Types reach its render map
+  only from another engine, whose text is Unicode; VARCHAR stored `?` for what
+  its code page lacks. NVARCHAR holds 4000 characters, then `(max)`.
+- **CockroachDB renders `integer` as `int4`** (its `integer` is 64-bit) and
+  fractional seconds at 6 at most.
 
 ## Connections, pools and transactions (adapters in `@foxschema/db`)
 

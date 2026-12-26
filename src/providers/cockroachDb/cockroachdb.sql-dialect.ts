@@ -1,4 +1,4 @@
-import type { SqlDialect } from '../../modules/dialect/sql-dialect.interface.js';
+import type { CanonicalType, SqlDialect } from '../../modules/dialect/sql-dialect.interface.js';
 import { postgresSqlDialect } from '../postgres/postgres.sql-dialect.js';
 
 /**
@@ -10,6 +10,21 @@ import { postgresSqlDialect } from '../postgres/postgres.sql-dialect.js';
  */
 export const cockroachDbSqlDialect: SqlDialect = {
   ...postgresSqlDialect,
+
+  // Two renderings PostgreSQL takes and Cockroach does not: `integer` means
+  // INT8 here, so the column came back as bigint and every later migration
+  // tried to retype it (refused on an identity column); and a precision above
+  // 6 is an error instead of a notice.
+  renderType(t: CanonicalType) {
+    if (t.base === 'integer') return { sql: 'int4' };
+    if ((t.base === 'time' || t.base === 'timestamp' || t.base === 'timestamptz') && (t.length ?? 0) > 6) {
+      return {
+        ...postgresSqlDialect.renderType({ ...t, length: 6 }),
+        warning: `${t.base} fractional seconds capped at 6; source precision ${t.length} narrowed`,
+      };
+    }
+    return postgresSqlDialect.renderType(t);
+  },
 
   dropDependentViewsBlock(): null {
     return null;
