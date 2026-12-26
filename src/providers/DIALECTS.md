@@ -153,8 +153,16 @@ Each dialect lives in `providers/<name>/<name>.sql-dialect.ts`.
 - **SQL Server renders text as NCHAR / NVARCHAR.** Types reach its render map
   only from another engine, whose text is Unicode; VARCHAR stored `?` for what
   its code page lacks. NVARCHAR holds 4000 characters, then `(max)`.
-- **CockroachDB renders `integer` as `int4`** (its `integer` is 64-bit) and
-  fractional seconds at 6 at most.
+- **CockroachDB renders `integer` as `int4`** (its `integer` is 64-bit).
+- **PostgreSQL and its relatives get at most 6 digits of a second**, with a
+  note: PostgreSQL cuts a longer request itself, CockroachDB refuses it.
+- **A type equals what it is migrated to** (`sameTypeBetween`), in either
+  direction: `boolean` and SQLite `INTEGER`, `integer` and Oracle `NUMBER(10,0)`.
+  A column that changes in another way keeps such a type as it is.
+- **SQLite ignores a text length** (`ignoresTextLength`), so as a target its
+  length is no difference.
+- **Foreign keys match by columns and parent, not by name.** SQLite does not
+  report the names. The index MySQL and MariaDB make for a key is part of it.
 
 ## Connections, pools and transactions (adapters in `@foxschema/db`)
 

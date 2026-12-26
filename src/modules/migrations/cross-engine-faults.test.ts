@@ -134,3 +134,84 @@ it("a SQLite foreign key names its parent without the schema", async () => {
   expect(sql).toContain('CREATE TABLE main.people');
   expect(sql).toContain('REFERENCES parent (');
 });
+
+describe('after a migration nothing is left to change', () => {
+  const column = (type: string, defaultValue?: string) => [table([{ name: 'c', type, defaultValue }])];
+
+  it.each([
+    ['postgres', 'boolean', 'sqlite', 'INTEGER'],
+    ['mysql', 'tinyint(1)', 'oracle', 'NUMBER(1,0)'],
+    ['postgres', 'bigint', 'sqlite', 'INTEGER'],
+    ['postgres', 'integer', 'oracle', 'NUMBER(10,0)'],
+    ['postgres', 'date', 'sqlite', 'TEXT'],
+    ['sqlite', 'DATETIME', 'sqlserver', 'datetime2'],
+    ['sqlserver', 'datetime2(7)', 'postgres', 'timestamp(6) without time zone'],
+    ['mysql', 'varchar(120)', 'sqlite', 'VARCHAR(80)'],
+  ])('%s %s and %s %s, in both directions', async (from, type, to, became) => {
+    expect(await script(column(type), column(became), from, to)).toBe('');
+    if (type !== 'varchar(120)') expect(await script(column(became), column(type), to, from)).toBe('');
+  });
+
+  it.each([
+    ['postgres', 'integer', 'oracle', 'NUMBER(20,0)'],
+    ['postgres', 'text', 'sqlite', 'INTEGER'],
+    ['postgres', 'character varying(120)', 'mysql', 'varchar(80)'],
+    ['sqlite', 'VARCHAR(120)', 'postgres', 'character varying(80)'],
+    ['postgres', 'numeric(10,2)', 'oracle', 'NUMBER(10,0)'],
+  ])('%s %s and %s %s are still a change', async (from, type, to, other) => {
+    expect(await script(column(type), column(other), from, to)).not.toBe('');
+  });
+
+  it('leaves a matching type alone when only the nullability changes', async () => {
+    const sql = await script(
+      [table([{ name: 'c', type: 'INTEGER', nullable: false }])], column('bigint'), 'sqlite', 'postgres'
+    );
+    expect(sql).toContain('SET NOT NULL');
+    expect(sql).not.toMatch(/TYPE integer/i);
+  });
+
+  it('reads int(11) and int as one type in the MySQL family, but not tinyint(1) and tinyint', async () => {
+    expect(await script(column('int'), column('int(11)'), 'mysql', 'mariadb')).toBe('');
+    expect(await script(column('bigint(20) unsigned'), column('bigint unsigned'), 'mariadb', 'mysql')).toBe('');
+    expect(await script(column('bigint(20) unsigned'), column('bigint'), 'mariadb', 'mysql')).not.toBe('');
+    expect(await script(column('tinyint(1)'), column('tinyint'), 'mysql', 'mariadb')).not.toBe('');
+  });
+
+  it('reads a cast NULL default as no default', async () => {
+    expect(await script(column('varchar(9)', 'NULL'), column('character varying(9)', 'NULL::character varying'), 'mariadb', 'postgres')).toBe('');
+    expect(await script(column('varchar(9)'), column('character varying(9)', "'NULL::x'"), 'mariadb', 'postgres')).not.toBe('');
+  });
+});
+
+describe('foreign keys between engines', () => {
+  const child = (names: string[], indexed = false): TableSchema => ({
+    ...table([{ name: 'made_by', type: 'int' }, { name: 'seen_by', type: 'int' }]),
+    indices: indexed ? names.map((name, i) => ({ name, columns: [['made_by', 'seen_by'][i]!], unique: false })) : [],
+    foreignKeys: names.map((name, i) => ({
+      name, columns: [['made_by', 'seen_by'][i]!], referencedTable: 'users', referencedColumns: ['id'],
+    })),
+  });
+
+  it('match by what they say when SQLite gives them one made-up name', async () => {
+    expect(await script([child(['fk_made', 'fk_seen'])], [child(['fk_people_users', 'fk_people_users'])], 'postgres', 'sqlite')).toBe('');
+  });
+
+  it('still show one that is missing', async () => {
+    expect(await script([child(['fk_made', 'fk_seen'])], [child(['other'])], 'postgres', 'mysql')).toContain('fk_seen');
+  });
+
+  it("do not report the index MySQL makes for them, but do report another", async () => {
+    expect(await script([child(['fk_made'])], [child(['fk_made'], true)], 'sqlite', 'mysql')).toBe('');
+    expect(await script([child(['fk_made'], true)], [child(['fk_made'])], 'mysql', 'sqlite')).toBe('');
+    expect(await script([child(['fk_made'], true)], [child([])], 'mysql', 'postgres')).toContain('CREATE INDEX');
+    const extra = child(['fk_made'], true);
+    extra.indices.push({ name: 'ix_seen', columns: ['seen_by'], unique: false });
+    expect(await script([child(['fk_made'])], [extra], 'sqlite', 'mysql')).toContain('ix_seen');
+  });
+});
+
+it('PostgreSQL is asked for the six digits of a second it keeps, with a note', async () => {
+  const sql = await script([table([{ name: 'c', type: 'datetime2(7)' }])], [], 'sqlserver', 'postgres');
+  expect(sql).toContain('timestamp(6)');
+  expect(sql).toContain('capped at 6');
+});

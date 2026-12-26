@@ -56,6 +56,8 @@ const types = makeDialectTypeFns({
 });
 
 export const sqliteSqlDialect: SqlDialect = {
+  ignoresTextLength: true,
+
   identityClause(_c: ColumnSpec): string {
     // INTEGER PRIMARY KEY is implicitly autoincrement in SQLite — no extra keyword
     return '';

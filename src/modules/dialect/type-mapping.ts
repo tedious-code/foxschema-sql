@@ -192,3 +192,37 @@ export function canonicalEquals(a: CanonicalType, b: CanonicalType): boolean {
       return true;
   }
 }
+
+/** `NUMBER(10)` and `NUMBER(10,0)` are one type, spelled by hand and by the catalog. */
+function sameSpelling(a: string, b: string): boolean {
+  const [x, y] = [tokenizeType(a), tokenizeType(b)];
+  return (
+    x.name === y.name &&
+    (x.precision ?? x.length) === (y.precision ?? y.length) &&
+    (x.scale ?? 0) === (y.scale ?? 0) &&
+    !!x.lengthIsMax === !!y.lengthIsMax
+  );
+}
+
+/** Whether `actual` is the type `dialect` is given when `wanted` is migrated to it. */
+function isRenderingOf(dialect: SqlDialect, wanted: CanonicalType, actual: string): boolean {
+  if (wanted.base === 'unknown') return false;
+  const rendered = dialect.renderType(wanted).sql;
+  return sameSpelling(rendered, actual) || canonicalEquals(dialect.parseType(rendered), dialect.parseType(actual));
+}
+
+/**
+ * Whether two columns on different engines have the same type, as far as those
+ * engines can say it. Besides equal types, that is a type migrated to the
+ * nearest one the other engine has: a boolean is INTEGER on SQLite and
+ * NUMBER(1) on Oracle, so reporting that pair would never end, and following
+ * the report the other way would turn a boolean into a number.
+ */
+export function sameTypeBetween(source: SqlDialect, sourceType: string, target: SqlDialect, targetType: string): boolean {
+  const from = source.parseType(sourceType);
+  const to = target.parseType(targetType);
+  if (canonicalEquals(from, to)) return true;
+  // The target keeps a declared length but does not apply it, and cannot change it.
+  if (target.ignoresTextLength && from.base === 'varchar' && to.base === 'varchar') return true;
+  return isRenderingOf(target, from, targetType) || isRenderingOf(source, to, sourceType);
+}

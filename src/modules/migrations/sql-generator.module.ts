@@ -4,6 +4,7 @@ import type { IndexInfo } from '../../interfaces/index.js';
 import type { SqlDialect, ColumnSpec } from '../dialect/sql-dialect.interface.js';
 import { resolveDialect, tryResolveDialect } from '../dialect/registry.js';
 import { booleanDefault } from '../dialect/boolean-default.js';
+import { sameTypeBetween } from '../dialect/type-mapping.js';
 import { portableCollation } from '../dialect/collation.js';
 import { dialectSupportsFk, type FkFeatureSupport } from '../dialect/fk-support.js';
 import { bareObjectName, compareKey } from '../schema-diff/compare-key.js';
@@ -1138,8 +1139,14 @@ export class SqlGeneratorModule {
       let retypedColumns = false;
       for (const col of obj.columnDiffs.filter((c) => c.status === 'MODIFIED')) {
         if (!col.source) continue;
-        if (col.target && col.source.type !== col.target.type) retypedColumns = true;
-        const translated = this.translateType(col.source.type, mapping);
+        // Another part of the column changed: leave a type that already matches
+        // as it is, or a BIGINT would shrink to the INTEGER SQLite calls it.
+        const keepsType =
+          !!col.target &&
+          this.isCrossDialect(mapping) &&
+          sameTypeBetween(resolveDialect(mapping!.sourceDialect!), col.source.type, dialect, col.target.type);
+        if (col.target && col.source.type !== col.target.type && !keepsType) retypedColumns = true;
+        const translated: { sql: string; warning?: string } = keepsType ? { sql: col.target!.type } : this.translateType(col.source.type, mapping);
         if (translated.warning) statements.push(oneLineComment(`-- review: ${col.name}: ${translated.warning}`));
         // Cross-dialect: the raw default AND collation are source-dialect vocabulary
         // (collation names don't map across engines any more than default expressions
