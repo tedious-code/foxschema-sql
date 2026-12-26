@@ -49,8 +49,8 @@ describe('cross-dialect type translation', () => {
   it('SQL Server → Postgres', () => {
     expect(xlate(mssql, pg, 'bit').sql).toBe('boolean');
     expect(xlate(mssql, pg, 'nvarchar(max)').sql).toBe('text');
-    // Bare datetime2 ≡ datetime2(7) in SQL Server.
-    expect(xlate(mssql, pg, 'datetime2').sql).toBe('timestamp(7)');
+    // Bare datetime2 ≡ datetime2(7) in SQL Server; PostgreSQL keeps six digits.
+    expect(xlate(mssql, pg, 'datetime2').sql).toBe('timestamp(6)');
     expect(xlate(mssql, pg, 'uniqueidentifier').sql).toBe('uuid');
   });
 
@@ -130,7 +130,7 @@ describe('cross-dialect type translation', () => {
     expect(mysql.parseType('datetime(6)')).toMatchObject({ base: 'timestamp', length: 6 });
     expect(xlate(pg, mysql, 'timestamp(6)').sql).toBe('datetime(6)');
     expect(xlate(mysql, mysql, 'datetime(6)').sql).toBe('datetime(6)');
-    expect(xlate(mssql, pg, 'datetime2(7)').sql).toBe('timestamp(7)');
+    expect(xlate(mssql, pg, 'datetime2(7)').sql).toBe('timestamp(6)');
     // MySQL max fsp is 6 — clamp datetime2(7) rather than inventing datetime(7).
     const mssqlToMysql = xlate(mssql, mysql, 'datetime2(7)');
     expect(mssqlToMysql.sql).toBe('datetime(6)');

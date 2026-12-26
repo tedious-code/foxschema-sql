@@ -135,6 +135,12 @@ export interface SqlDialect {
     target: TableSchema
   ): string[];
 
+  /**
+   * The engine accepts `VARCHAR(80)` but stores longer text all the same
+   * (SQLite). Another engine's length is then no difference worth reporting.
+   */
+  ignoresTextLength?: boolean;
+
   /** Parse a native type string (e.g. "VARCHAR(255)") into the canonical model. */
   parseType(raw: string): CanonicalType;
 

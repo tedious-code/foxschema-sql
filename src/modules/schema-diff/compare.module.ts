@@ -2,7 +2,8 @@ import { type SchemaCompareResult, type TableDiff, type ColumnDiff, type IndexDi
 import { type TableSchema, type ColumnInfo, type IndexInfo, type ForeignKeyInfo, type TriggerInfo } from '../../interfaces/index.js';
 import type { SqlDialect } from '../dialect/sql-dialect.interface.js';
 import { resolveDialect } from '../dialect/registry.js';
-import { canonicalEquals } from '../dialect/type-mapping.js';
+import { sameTypeBetween } from '../dialect/type-mapping.js';
+import { dialectFamily } from '../../providers/provider-settings.js';
 import { booleanDefault } from '../dialect/boolean-default.js';
 import { portableCollation } from '../dialect/collation.js';
 import { compareKey } from './compare-key.js';
@@ -112,7 +113,7 @@ export class CompareModule {
       } else if (source && target) {
         // Evaluate structural differences
         const columnDiffs = this.compareColumns(source.columns, target.columns);
-        const indexDiffs = this.compareIndices(source.indices, target.indices);
+        const indexDiffs = this.compareIndices(source, target);
         const foreignKeyDiffs = this.compareForeignKeys(source.foreignKeys, target.foreignKeys);
         const triggerDiffs = this.compareTriggers(source.triggers ?? [], target.triggers ?? []);
 
@@ -212,7 +213,8 @@ export class CompareModule {
     // no-default columns (MySQL 8 reports a real NULL there), so without this
     // a MariaDB side false-flags every nullable column against any engine
     // that reports "no default" as absent.
-    if (d.trim().toUpperCase() === 'NULL') return '';
+    // PostgreSQL stores it with a cast: `NULL::character varying`.
+    if (/^null(::|$)/i.test(d.trim())) return '';
     // Drop schema qualifiers first, so SQL Server `NEXT VALUE FOR [demo_a].[order_seq]`
     // matches its migrated `[demo_b].[order_seq]` counterpart.
     return this.stripSchemaQualifiers(d)
@@ -248,7 +250,14 @@ export class CompareModule {
 
   private typeChanged(sourceType: string, targetType: string): boolean {
     if (this.sourceDialect && this.targetDialect) {
-      return !canonicalEquals(this.sourceDialect.parseType(sourceType), this.targetDialect.parseType(targetType));
+      return !sameTypeBetween(this.sourceDialect, sourceType, this.targetDialect, targetType);
+    }
+    // MariaDB and MySQL 5.7 report `int(11)`, MySQL 8 `int`: a display width,
+    // not a size. TINYINT(1) keeps its own, being how a boolean is written.
+    if (dialectFamily(this.dialectNames.source ?? '') === 'mysql' && dialectFamily(this.dialectNames.target ?? '') === 'mysql') {
+      const withoutWidth = (type: string) =>
+        /zerofill|^tinyint\(1\)/i.test(type) ? type : type.replace(/^((?:tiny|small|medium|big)?int|integer)\s*\(\d+\)/i, '$1');
+      return withoutWidth(sourceType).toLowerCase() !== withoutWidth(targetType).toLowerCase();
     }
     return sourceType.toLowerCase() !== targetType.toLowerCase();
   }
@@ -338,7 +347,24 @@ export class CompareModule {
     return diffs.map((d, i) => (nameOnlyIdx.has(i) ? { ...d, nameOnly: true } : d));
   }
 
-  private compareIndices(sourceInds: IndexInfo[], targetInds: IndexInfo[]): IndexDiff[] {
+  /**
+   * MySQL and MariaDB make an index for a foreign key that has none, under the
+   * key's name, and refuse to drop it. It is part of the key: when the other
+   * side has that key too, the index is not a difference.
+   */
+  private isForeignKeyIndex(diff: IndexDiff, source: TableSchema, target: TableSchema): boolean {
+    const index = diff.source ?? diff.target;
+    const [owner, other, engine] = diff.source
+      ? [source, target, this.dialectNames.source]
+      : [target, source, this.dialectNames.target];
+    if (!index || index.unique || dialectFamily(engine ?? '') !== 'mysql') return false;
+    const own = owner.foreignKeys.find((f) => this.key(f.name) === this.key(diff.name) && this.sameColumns(f.columns, index.columns));
+    return !!own && other.foreignKeys.some((f) => this.sameForeignKey(f, own));
+  }
+
+  private compareIndices(source: TableSchema, target: TableSchema): IndexDiff[] {
+    const sourceInds = source.indices;
+    const targetInds = target.indices;
     const sMap = new Map(sourceInds.map((i) => [this.key(i.name), i]));
     const tMap = new Map(targetInds.map((i) => [this.key(i.name), i]));
     const allIndNames = Array.from(new Set([...Array.from(sMap.keys()), ...Array.from(tMap.keys())]));
@@ -363,7 +389,11 @@ export class CompareModule {
       return { name, status: 'UNCHANGED' as const };
     });
 
-    return this.markNameOnlyIndexRenames(byName);
+    return this.markNameOnlyIndexRenames(byName).map((d) =>
+      (d.status === 'REMOVED' || d.status === 'ADDED') && !d.nameOnly && this.isForeignKeyIndex(d, source, target)
+        ? { ...d, status: 'UNCHANGED' as const }
+        : d
+    );
   }
 
   private compareTriggers(sourceTrgs: TriggerInfo[], targetTrgs: TriggerInfo[]): TriggerDiff[] {
@@ -390,7 +420,33 @@ export class CompareModule {
     });
   }
 
+  private sameForeignKey(a: ForeignKeyInfo, b: ForeignKeyInfo): boolean {
+    return (
+      this.sameColumns(a.columns, b.columns) &&
+      this.key(a.referencedTable) === this.key(b.referencedTable) &&
+      this.sameColumns(a.referencedColumns, b.referencedColumns)
+    );
+  }
+
   private compareForeignKeys(sourceFks: ForeignKeyInfo[], targetFks: ForeignKeyInfo[]): ForeignKeyDiff[] {
+    // Between engines the same key under another name is the same key: SQLite
+    // does not report the name a key was given, so its provider makes one up.
+    const paired: ForeignKeyDiff[] = [];
+    if (this.sourceDialect) {
+      const left = [...targetFks];
+      sourceFks = sourceFks.filter((source) => {
+        const at = left.findIndex((target) => this.sameForeignKey(source, target));
+        if (at < 0) return true;
+        const [target] = left.splice(at, 1);
+        paired.push({ name: this.key(source.name), status: 'UNCHANGED', source, target });
+        return false;
+      });
+      targetFks = left;
+    }
+    return [...paired, ...this.compareForeignKeysByName(sourceFks, targetFks)];
+  }
+
+  private compareForeignKeysByName(sourceFks: ForeignKeyInfo[], targetFks: ForeignKeyInfo[]): ForeignKeyDiff[] {
     const sMap = new Map(sourceFks.map((f) => [this.key(f.name), f]));
     const tMap = new Map(targetFks.map((f) => [this.key(f.name), f]));
     const allFkNames = Array.from(new Set([...Array.from(sMap.keys()), ...Array.from(tMap.keys())]));
@@ -404,11 +460,7 @@ export class CompareModule {
       } else if (!sFk && tFk) {
         return { name, status: 'REMOVED', target: tFk };
       } else if (sFk && tFk) {
-        const colChanged = !this.sameColumns(sFk.columns, tFk.columns);
-        const refTableChanged = this.key(sFk.referencedTable) !== this.key(tFk.referencedTable);
-        const refColChanged = !this.sameColumns(sFk.referencedColumns, tFk.referencedColumns);
-
-        if (colChanged || refTableChanged || refColChanged) {
+        if (!this.sameForeignKey(sFk, tFk)) {
           return { name, status: 'MODIFIED', source: sFk, target: tFk };
         }
         return { name, status: 'UNCHANGED', source: sFk, target: tFk };

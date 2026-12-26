@@ -5,7 +5,7 @@ import {
   plain,
   sized,
   decimalAs,
-  temporalAs,
+  temporalAsMax,
   withDefaultTemporalFsp,
 } from '../../modules/dialect/type-mapping.js';
 
@@ -65,9 +65,10 @@ const types = makeDialectTypeFns({
     varbinary: plain('bytea'),
     blob: plain('bytea'),
     date: plain('date'),
-    time: temporalAs('time'),
-    timestamp: temporalAs('timestamp'),
-    timestamptz: temporalAs('timestamptz'),
+    // PostgreSQL keeps six digits of a second, and cuts a longer request itself.
+    time: temporalAsMax('time', 6),
+    timestamp: temporalAsMax('timestamp', 6),
+    timestamptz: temporalAsMax('timestamptz', 6),
     uuid: plain('uuid'),
     json: plain('jsonb'),
     xml: plain('xml'),
