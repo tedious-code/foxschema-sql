@@ -91,3 +91,46 @@ describe('CockroachDB types', () => {
     expect(render('postgres', 'timestamp(3) without time zone').sql).toBe('timestamp(3)');
   });
 });
+
+describe('boolean defaults', () => {
+  const flag = (type: string, defaultValue: string) => table([{ name: 'active', type, defaultValue }]);
+
+  it.each([
+    ['mysql', 'tinyint(1)', '1', 'postgres', 'DEFAULT true'],
+    ['mysql', 'tinyint(1)', '0', 'cockroachdb', 'DEFAULT false'],
+    ['sqlserver', 'bit', '((1))', 'postgres', 'DEFAULT true'],
+    ['sqlite', 'BOOLEAN', '1', 'db2', 'DEFAULT true'],
+    ['postgres', 'boolean', 'true', 'mysql', 'DEFAULT 1'],
+    ['postgres', 'boolean', 'false', 'sqlserver', 'DEFAULT 0'],
+    ['postgres', 'boolean', 'true', 'oracle', 'DEFAULT 1'],
+    ['postgres', 'boolean', 'true', 'sqlite', 'DEFAULT 1'],
+  ])('%s %s DEFAULT %s goes to %s as %s', async (from, type, value, to, expected) => {
+    expect(await script([flag(type, value)], [], from, to)).toContain(expected);
+    // ADD COLUMN takes another path than CREATE TABLE.
+    const before = table([{ name: 'id', type: 'integer' }]);
+    const after = { ...before, columns: [...before.columns, ...flag(type, value).columns] };
+    expect(await script([after], [before], from, to)).toContain(expected);
+  });
+
+  it('are compared as values, and a real change still shows', async () => {
+    expect(await script([flag('boolean', 'true')], [flag('tinyint(1)', '1')], 'postgres', 'mysql')).toBe('');
+    expect(await script([flag('boolean', 'true')], [flag('tinyint(1)', '0')], 'postgres', 'mysql')).not.toBe('');
+  });
+
+  it('leave a number that is not a boolean alone', async () => {
+    expect(await script([flag('int', '1')], [], 'mysql', 'postgres')).toContain('integer DEFAULT 1');
+  });
+});
+
+it("a SQLite foreign key names its parent without the schema", async () => {
+  const child: TableSchema = {
+    ...table([{ name: 'parent_id', type: 'INTEGER' }]),
+    foreignKeys: [{ name: 'fk_parent', columns: ['parent_id'], referencedTable: 'main.parent', referencedColumns: ['id'] }],
+  };
+  const { tables } = await new CompareModule().compare([child], [], { source: 'sqlite', target: 'sqlite' });
+  const sql = new SqlGeneratorModule()
+    .generateMigrationPlan(tables, 'sqlite', { sourceDialect: 'sqlite', targetDialect: 'sqlite', targetSchema: 'main' }, tables)
+    .flatMap((x) => x.statements).join('\n');
+  expect(sql).toContain('CREATE TABLE main.people');
+  expect(sql).toContain('REFERENCES parent (');
+});

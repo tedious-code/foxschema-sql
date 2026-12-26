@@ -3,6 +3,7 @@ import { type TableSchema, type ColumnInfo, type IndexInfo, type ForeignKeyInfo,
 import type { SqlDialect } from '../dialect/sql-dialect.interface.js';
 import { resolveDialect } from '../dialect/registry.js';
 import { canonicalEquals } from '../dialect/type-mapping.js';
+import { booleanDefault } from '../dialect/boolean-default.js';
 import { portableCollation } from '../dialect/collation.js';
 import { compareKey } from './compare-key.js';
 import { normalizeDefinitionText, stripSchemaQualifiers } from './definition-text.js';
@@ -230,6 +231,21 @@ export class CompareModule {
       .trim();
   }
 
+  /**
+   * Between engines a boolean's default is compared as a value: `true` on
+   * PostgreSQL is 1 on MySQL and SQL Server.
+   */
+  private defaultChanged(source: ColumnInfo, target: ColumnInfo): boolean {
+    if (this.sourceDialect && this.targetDialect) {
+      const isBoolean =
+        this.sourceDialect.parseType(source.type).base === 'boolean' || this.targetDialect.parseType(target.type).base === 'boolean';
+      const from = booleanDefault(source.defaultValue);
+      const to = booleanDefault(target.defaultValue);
+      if (isBoolean && from !== undefined && to !== undefined) return from !== to;
+    }
+    return this.normalizeDefault(source.defaultValue) !== this.normalizeDefault(target.defaultValue);
+  }
+
   private typeChanged(sourceType: string, targetType: string): boolean {
     if (this.sourceDialect && this.targetDialect) {
       return !canonicalEquals(this.sourceDialect.parseType(sourceType), this.targetDialect.parseType(targetType));
@@ -270,7 +286,7 @@ export class CompareModule {
       } else if (sCol && tCol) {
         const typeChanged = this.typeChanged(sCol.type, tCol.type);
         const nullChanged = sCol.nullable !== tCol.nullable;
-        const defaultChanged = this.normalizeDefault(sCol.defaultValue) !== this.normalizeDefault(tCol.defaultValue);
+        const defaultChanged = this.defaultChanged(sCol, tCol);
         const pkChanged = sCol.primaryKey !== tCol.primaryKey;
         const identityChanged = !!sCol.identity !== !!tCol.identity;
         const collationChanged = this.collationChanged(sCol.collation, tCol.collation);
