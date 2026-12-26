@@ -9,7 +9,15 @@ import {
   temporalAs,
   warn,
   tokenizeType,
+  type RenderRule,
 } from '../../modules/dialect/type-mapping.js';
+
+/** NCHAR and NVARCHAR take at most 4000 characters; longer text needs (max). */
+const unicodeText = (kw: string, unsized: string, unsizedWarning?: string): RenderRule => (t) => {
+  if (!t.length) return unsizedWarning ? { sql: unsized, warning: unsizedWarning } : unsized;
+  if (t.length <= 4000) return `${kw}(${t.length})`;
+  return { sql: 'nvarchar(max)', warning: `${kw} holds at most 4000 characters; ${t.length} mapped to nvarchar(max)` };
+};
 
 const types = makeDialectTypeFns({
   label: 'SQL Server',
@@ -59,8 +67,10 @@ const types = makeDialectTypeFns({
     ),
     real: plain('real'),
     double: plain('float'),
-    char: sized('char'),
-    varchar: sizedOr('varchar', 'varchar(255)', 'SQL Server VARCHAR needs a length; defaulted to varchar(255)'),
+    // NCHAR / NVARCHAR: these render types coming from another engine, where
+    // text is Unicode. CHAR / VARCHAR store what their code page lacks as `?`.
+    char: unicodeText('nchar', 'nchar'),
+    varchar: unicodeText('nvarchar', 'nvarchar(255)', 'SQL Server NVARCHAR needs a length; defaulted to nvarchar(255)'),
     text: plain('nvarchar(max)'),
     binary: sized('binary'),
     varbinary: sizedOr('varbinary', 'varbinary(max)'),

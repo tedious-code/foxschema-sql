@@ -223,6 +223,11 @@ export const db2SqlDialect: SqlDialect = {
     return db2Drop('VIEW', name);
   },
 
+  // Db2 refuses `DROP ROLE IF EXISTS`.
+  dropRoleStatement(role: string): string {
+    return `DROP ROLE ${role};`;
+  },
+
   dropSequenceStatement(name: string, _version?: string): string {
     return db2Drop('SEQUENCE', name);
   },
