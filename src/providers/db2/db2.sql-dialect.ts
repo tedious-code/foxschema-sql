@@ -107,6 +107,12 @@ function db2DropConstraint(tableName: string, fkName: string): string {
 }
 
 export const db2SqlDialect: SqlDialect = {
+  // Unqualified routine names follow CURRENT PATH, not CURRENT SCHEMA.
+  scriptSession(schema) {
+    const s = schema?.toUpperCase();
+    return { before: s ? [`SET CURRENT SCHEMA = ${s};`, `SET CURRENT PATH = SYSTEM PATH, ${s};`] : [] };
+  },
+
   identityClause(c: ColumnSpec): string {
     return c.identity ? ` GENERATED ${c.identityGeneration ?? 'ALWAYS'} AS IDENTITY` : '';
   },

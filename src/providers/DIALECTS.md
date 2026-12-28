@@ -20,6 +20,7 @@ Each dialect lives in `providers/<name>/<name>.sql-dialect.ts`.
 | `dropForeignKeyStatement` | `ALTER TABLE t DROP CONSTRAINT IF EXISTS name;` | engine lacks `DROP CONSTRAINT [IF EXISTS]` |
 | `serialSequenceFromDefault` | no pre-created sequence | serial columns reference a backing sequence (Postgres) |
 | `dropDependentViewsBlock` / `recreateDependentViewsBlock` | none | ALTER/DROP COLUMN fails while a view depends on the column (Postgres) |
+| `scriptSession` | nothing around the script | the engine has a session schema (unqualified names in a view or routine body), or a step needs one transaction (Postgres: the saved views are in an `ON COMMIT DROP` table). Script text only: the executor does both itself |
 | `nullableTypeWrapper` | append `NULL`/`NOT NULL` | nullability is encoded in the type (ClickHouse `Nullable(T)`) |
 | `inlinePrimaryKeyConstraint` | emit `PRIMARY KEY (cols)` inside CREATE TABLE | engine rejects a table-level PK (ClickHouse: only CHECK/ASSUME there) |
 | `createTableSuffix` | none | clauses after the column list — ClickHouse `ENGINE = MergeTree ORDER BY …` |

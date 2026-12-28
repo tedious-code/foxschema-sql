@@ -18,6 +18,11 @@ export const cockroachDbSqlDialect: SqlDialect = {
     return postgresSqlDialect.renderType(t);
   },
 
+  // No transaction: CockroachDB commits around most DDL.
+  scriptSession(schema) {
+    return { before: schema ? [`SET search_path TO ${schema};`] : [] };
+  },
+
   dropDependentViewsBlock(): null {
     return null;
   },

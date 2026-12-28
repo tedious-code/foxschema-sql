@@ -100,6 +100,10 @@ const mysqlDialect: SqlDialect = {
     return c.identity ? ` AUTO_INCREMENT` : '';
   },
 
+  scriptSession(schema) {
+    return { before: schema ? [`USE \`${schema.replace(/`/g, '``')}\`;`] : [] };
+  },
+
   // Backticks, not ANSI double quotes: MySQL only reads `"x"` as an identifier
   // under ANSI_QUOTES, which is off by default. An embedded backtick doubles.
   quoteIdentifier(name: string): string {

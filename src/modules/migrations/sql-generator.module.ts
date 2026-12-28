@@ -1931,31 +1931,39 @@ export class SqlGeneratorModule {
       return sql + `-- No schema changes detected. Target database is in sync with source.`;
     }
 
-    // Removed types and sequences are planned after the ALTER phase; a DROP
-    // step past the first non-DROP one belongs in the closing section, so the
-    // script runs top to bottom in the same order the executor does.
+    // Run as a file, the script has no executor to set the schema or open the
+    // transaction. Comments alone get neither: there is nothing to run.
+    const runs = steps.some((s) => s.statements.some((st) => st.split('\n').some((l) => l.trim() && !l.trim().startsWith('--'))));
+    const session = runs ? resolveDialect(dialectStr).scriptSession?.(mapping?.targetSchema?.trim() || undefined) : undefined;
+    if (session?.before.length) sql += session.before.join('\n') + `\n\n`;
+
+    // One heading per run of like steps, in plan order: that order is the one
+    // in which each step can run, so grouping by action would break it (a new
+    // view created before the column it reads).
+    const altersFrom = steps.findIndex((s) => s.action === 'ALTER');
     const firstNonDrop = steps.findIndex((s) => s.action !== 'DROP');
-    const isLateDrop = (s: MigrationStep, i: number) =>
-      s.action === 'DROP' && firstNonDrop >= 0 && i > firstNonDrop;
-    const sections: Array<{ title: string; pick: (s: MigrationStep, i: number) => boolean }> = [
-      { title: 'DROP REMOVED OBJECTS', pick: (s, i) => s.action === 'DROP' && !isLateDrop(s, i) },
-      { title: 'CREATE ADDED OBJECTS', pick: (s) => s.action === 'CREATE' },
-      { title: 'ALTER MODIFIED OBJECTS', pick: (s) => s.action === 'ALTER' },
-      { title: 'DROP REMOVED TYPES AND SEQUENCES', pick: isLateDrop },
-    ];
-
-    for (const section of sections) {
-      const sectionSteps = steps.filter(section.pick);
-      if (sectionSteps.length === 0) continue;
-
-      sql += `-- -------------------------------------------------------------------------\n`;
-      sql += `-- ${section.title}\n`;
-      sql += `-- -------------------------------------------------------------------------\n`;
-      for (const step of sectionSteps) {
-        sql += `-- ${step.action} ${step.objectType}: ${step.objectName}\n`;
-        sql += step.statements.join('\n') + `\n\n`;
+    let heading = '';
+    steps.forEach((step, i) => {
+      const title =
+        step.action === 'ALTER'
+          ? 'ALTER MODIFIED OBJECTS'
+          : step.action === 'DROP'
+            ? firstNonDrop >= 0 && i > firstNonDrop
+              ? 'DROP REMOVED TYPES AND SEQUENCES'
+              : 'DROP REMOVED OBJECTS'
+            : altersFrom >= 0 && i > altersFrom
+              ? 'CREATE ADDED VIEWS AND TRIGGERS'
+              : 'CREATE ADDED OBJECTS';
+      if (title !== heading) {
+        heading = title;
+        sql += `-- -------------------------------------------------------------------------\n`;
+        sql += `-- ${title}\n`;
+        sql += `-- -------------------------------------------------------------------------\n`;
       }
-    }
+      sql += `-- ${step.action} ${step.objectType}: ${step.objectName}\n`;
+      sql += step.statements.join('\n') + `\n\n`;
+    });
+    if (session?.after?.length) sql += session.after.join('\n') + `\n`;
 
     return sql;
   }

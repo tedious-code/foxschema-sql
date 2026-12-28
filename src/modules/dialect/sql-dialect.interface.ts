@@ -417,4 +417,13 @@ export interface SqlDialect {
    * instead of a clause.
    */
   alterSequenceRestart?(start: string): string;
+
+  /**
+   * What the generated script needs around its statements to run as a file, the
+   * way the executor runs the plan: the target schema set for unqualified names
+   * (a view or routine body), and a transaction where a step relies on one.
+   * `schema` is undefined when none was chosen. Omit on an engine with no
+   * session schema (SQL Server, SQLite, ClickHouse).
+   */
+  scriptSession?(schema: string | undefined): { before: string[]; after?: string[] };
 }
