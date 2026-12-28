@@ -71,6 +71,11 @@ const types = makeDialectTypeFns({
 });
 
 export const redshiftSqlDialect: SqlDialect = {
+  // No transaction: Redshift refuses ALTER COLUMN TYPE inside one.
+  scriptSession(schema) {
+    return { before: schema ? [`SET search_path TO ${schema};`] : [] };
+  },
+
   // Redshift uses IDENTITY(seed, step) on the column, not GENERATED ALWAYS AS IDENTITY
   identityClause(c: ColumnSpec): string {
     return c.identity ? ' IDENTITY(0,1)' : '';

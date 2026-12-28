@@ -109,6 +109,10 @@ function oracleSequenceOptions(opts: string): string {
 }
 
 export const oracleSqlDialect: SqlDialect = {
+  scriptSession(schema) {
+    return { before: schema ? [`ALTER SESSION SET CURRENT_SCHEMA = "${schema.toUpperCase()}";`] : [] };
+  },
+
   identityClause(c: ColumnSpec): string {
     return c.identity ? ` GENERATED ${c.identityGeneration ?? 'ALWAYS'} AS IDENTITY` : '';
   },

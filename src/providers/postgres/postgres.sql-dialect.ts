@@ -162,6 +162,12 @@ export const postgresSqlDialect: SqlDialect = {
     return m[1].replace(/"/g, '').replace(/^[^.]+\./, '');
   },
 
+  // One transaction, because the saved views below live in a temporary table
+  // that is dropped at COMMIT. LOCAL keeps the schema out of the session after it.
+  scriptSession(schema) {
+    return { before: ['BEGIN;', ...(schema ? [`SET LOCAL search_path TO ${schema};`] : [])], after: ['COMMIT;'] };
+  },
+
   dropDependentViewsBlock(qualifiedTable: string): string {
     const tbl = qualifiedTable.replace(/'/g, "''");
     const tmp = `_fs_vdep_${viewDepTag(qualifiedTable)}`;

@@ -75,6 +75,10 @@ const types = makeDialectTypeFns({
 });
 
 export const duckDbSqlDialect: SqlDialect = {
+  scriptSession(schema) {
+    return { before: schema ? [`SET schema = '${schema.replace(/'/g, "''")}';`] : [] };
+  },
+
   // DuckDB has no GENERATED ... AS IDENTITY; auto-increment is done with a
   // sequence + DEFAULT nextval, so no inline identity clause is emitted.
   identityClause(_c: ColumnSpec): string {
