@@ -8,6 +8,7 @@ import { booleanDefault } from '../dialect/boolean-default.js';
 import { portableCollation } from '../dialect/collation.js';
 import { compareKey } from './compare-key.js';
 import { normalizeDefinitionText, stripSchemaQualifiers } from './definition-text.js';
+import { unreadDefinitionWarnings } from './unread-definitions.js';
 
 export class CompareModule {
   /** When set (and the dialects differ), columns are compared by canonical type. */
@@ -173,9 +174,12 @@ export class CompareModule {
       }
     }
 
+    const tables = tableDiffs.sort((a, b) => a.tableName.localeCompare(b.tableName));
+    const warnings = unreadDefinitionWarnings(tables, this.dialectNames);
     return {
-      tables: tableDiffs.sort((a, b) => a.tableName.localeCompare(b.tableName)),
+      tables,
       summary: { added, removed, modified, unchanged },
+      ...(warnings.length ? { warnings } : {}),
     };
   }
 

@@ -422,8 +422,12 @@ a function body is refused by the database:
   user/DBA sets `log_bin_trust_function_creators=1` (session or my.cnf) once before the
   deploy, or the source routines carry a characteristic clause. (Decision: user/DBA
   owns the server flag; tool stays out of it.)
-- Provider gotchas: `ROUTINE_DEFINITION` can be NULL w/o `SHOW_ROUTINE` →
-  `SHOW CREATE FUNCTION/PROCEDURE` fallback. `COLUMN_DEFAULT` stores string
+- Provider gotchas: `ROUTINE_DEFINITION` is NULL for a user who neither created the
+  routine nor holds `SHOW_ROUTINE` (MySQL 8.0.20+) / `SHOW CREATE ROUTINE` (MariaDB
+  11.3+; `SELECT` on `mysql.proc` also works), and `SHOW CREATE FUNCTION/PROCEDURE`
+  answers NULL too. A view without `SHOW VIEW` has the text `''`. Compare names such
+  objects in its `warnings` (`schema-diff/unread-definitions.ts`). Without `TRIGGER`
+  the triggers are not listed at all, which nothing detects. `COLUMN_DEFAULT` stores string
   defaults unquoted → `normalizeDefault()`.
 
 ### PostgreSQL (`postgres.sql-dialect.ts`)
